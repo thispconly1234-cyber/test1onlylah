@@ -1,0 +1,2399 @@
+--[[
+    RoSiege aux  |  Linoria UI
+    Target game: RoSiege [BETA]
+
+    Design notes (important):
+    - This script NEVER hooks or patches game code. RoSiege's anti-cheat watches
+      ShotLine.direction/.fire and every Recoil module method with pristine clones +
+      behavioural spray tests, and reports tampering via Combat.BhZa9UETwm.
+    - Aim assist works by injecting real mouse input (mousemoverel), which flows
+      through the game's own LookInput pipeline - camera, AimSample checks and
+      server-seeded spread all stay consistent.
+    - ESP/chams are client-side Drawing/Highlight only; no remotes are fired.
+    - Characters are NOT Player.Characters. They live in a folder managed by
+      Combat.BodyIndex (fog-of-war gated) and are tagged with UserIds. Heads may be
+      renamed (attribute "HN"), so we use Combat.Rules.Head().
+]]
+
+-- // Services
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService      = game:GetService("HttpService")
+local Workspace        = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera      = Workspace.CurrentCamera
+
+-- // Game modules (READ-ONLY: require() is safe, modifying is not)
+local CombatFolder = game.ReplicatedStorage:WaitForChild("Combat")
+local BodyIndex    = require(CombatFolder:WaitForChild("BodyIndex"))
+local Rules        = require(CombatFolder:WaitForChild("Rules"))
+
+local STUDS_PER_METRE = Rules.StudsPerMetre or 4
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Linoria
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local repo         = "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/"
+local Library      = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager  = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Window = Library:CreateWindow({
+    Title = "RoSiege aux",
+    Center = true,
+    AutoShow = true,
+    TabPadding = 8,
+    MenuFadeTime = 0.2,
+})
+
+local Tabs = {
+    Combat          = Window:AddTab("Combat"),
+    Visuals         = Window:AddTab("Visuals"),
+    ["Gun Mods"]    = Window:AddTab("Gun Mods"),
+    ["UI Settings"] = Window:AddTab("UI Settings"),
+}
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Helpers
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local teamSetCache = {}
+local function getTeamSet(side)
+    if side ~= 1 and side ~= 2 then return nil end
+    local cached = teamSetCache[side]
+    local raw = Workspace:GetAttribute("OV_T" .. side)
+    if cached and cached.raw == raw then return cached.set end
+    local set = nil
+    if type(raw) == "string" then
+        local ok, arr = pcall(HttpService.JSONDecode, HttpService, raw)
+        if ok and type(arr) == "table" then
+            set = {}
+            if #arr > 0 then
+                -- array form: values are UserIds
+                for _, v in arr do
+                    local n = tonumber(v)
+                    if n then set[n] = true end
+                end
+            else
+                -- object form: keys are UserIds
+                for k in arr do
+                    local n = tonumber(k)
+                    if n then set[n] = true end
+                end
+            end
+        end
+    end
+    teamSetCache[side] = { raw = raw, set = set }
+    return set
+end
+
+local function getMySide()
+    local s = LocalPlayer:GetAttribute("OVSide")
+    if s == 1 or s == 2 then return s end
+    if s == "1" then return 1 end
+    if s == "2" then return 2 end
+    -- fallback: if the OVSide attribute lags, infer our side from which
+    -- team list contains our UserId (empty lists in FFA keep this safe)
+    for side = 1, 2 do
+        local set = getTeamSet(side)
+        if set and set[LocalPlayer.UserId] then return side end
+    end
+    return nil
+end
+
+-- Returns true when the body model belongs to the local player or a teammate
+local function isAlly(model)
+    local owner = BodyIndex.ownerOf(model)
+    if not owner or owner == LocalPlayer then return true end
+    local side = getMySide()
+    if not side then return false end -- FFA: everyone is an enemy
+    local set = getTeamSet(side)
+    if not set then return false end
+    return set[owner.UserId] == true
+end
+
+local function getBody(model) -- basic sanity: live fighter
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return nil end
+    return hum
+end
+
+local function getHead(model)
+    local ok, head = pcall(Rules.Head, model)
+    if ok and head then return head end
+    return model:FindFirstChild("Head")
+end
+
+local function getAimPart(model, partName)
+    if partName == "Head" then
+        return getHead(model)
+    elseif partName == "Torso" then
+        return model:FindFirstChild("Torso") or model:FindFirstChild("UpperTorso") or model.PrimaryPart
+    elseif partName == "Nearest" then
+        local best, bestDist
+        local camPos = Camera.CFrame.Position
+        for _, name in { "Head", "Torso", "Right Arm", "Left Arm", "Right Leg", "Left Leg" } do
+            local p = model:FindFirstChild(name)
+            if p and p:IsA("BasePart") then
+                local d = (p.Position - camPos).Magnitude
+                if not bestDist or d < bestDist then best, bestDist = p, d end
+            end
+        end
+        return best or getHead(model)
+    end
+    return getHead(model)
+end
+
+local visParams = RaycastParams.new()
+visParams.FilterType = Enum.RaycastFilterType.Exclude
+visParams.RespectCanCollide = false
+
+local function isVisible(model, part)
+    local origin = Camera.CFrame.Position
+    local delta = part.Position - origin
+    visParams.FilterDescendantsInstances = { model }
+    local hit = Workspace:Raycast(origin, delta, visParams)
+    if not hit then return true end
+    if hit.Instance == part then return true end
+    local anc = hit.Instance:FindFirstAncestorOfClass("Model")
+    return anc == model
+end
+
+-- Iterate live bodies (fog-drawn folder). includeAllies also yields teammates
+-- (never the local player's own body). Third arg = isAlly flag.
+local function eachTarget(callback, includeAllies)
+    local folder = BodyIndex.folder()
+    if not folder then return end
+    for _, model in folder:GetChildren() do
+        if model:IsA("Model") then
+            local hum = getBody(model)
+            if hum then
+                local owner = BodyIndex.ownerOf(model)
+                if owner ~= LocalPlayer then
+                    local ally = isAlly(model)
+                    if not ally or includeAllies then
+                        callback(model, hum, ally)
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- State
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local State = {
+    -- aim
+    AimEnabled    = false,
+    AimOnKeyOnly  = true,
+    AimFOV        = 90,
+    AimSmoothing  = 5,
+    AimPart       = "Head",
+    AimVisCheck   = true,
+    AimPrediction = 0,
+    ReactMin      = 120,
+    ReactMax      = 280,
+    ShowFOV       = false,
+    FOVColor      = Color3.fromRGB(255, 255, 255),
+    -- esp
+    ESPEnabled    = false,
+    ESPBoxes      = true,
+    BoxStyle      = "Full", -- "Full" | "Corner"
+    ESPNames      = true,
+    ESPHealth     = true,
+    ESPDistance   = true,
+    ESPWeapon     = true,
+    ESPTracers    = false,
+    ESPArrows     = false,
+    ESPSkeleton   = false,
+    SkeletonColor = Color3.fromRGB(255, 255, 255),
+    SkeletonThick = 1,
+    ESPNeon       = false,
+    VMNeon        = false,
+    VMNeonColor   = Color3.fromRGB(120, 220, 255),
+    VMOffset      = false,
+    VMOffX        = 0,
+    VMOffY        = 0,
+    VMOffZ        = 0,
+    ShowAllies    = false,
+    ESPLKL        = false,
+    LKLDur        = 4,
+    ESPSound      = false,
+    SoundDur      = 3,
+    SoundThroughFog = true,
+    ESPMaxDist    = 250,
+    -- per-element colors (enemies; allies use AllyColor)
+    BoxColor      = Color3.fromRGB(231, 80, 74),
+    NameColor     = Color3.fromRGB(255, 255, 255),
+    DistColor     = Color3.fromRGB(215, 215, 215),
+    WpnColor      = Color3.fromRGB(170, 178, 255),
+    ESPTracerColor = Color3.fromRGB(231, 80, 74),
+    NeonColor     = Color3.fromRGB(255, 90, 90),
+    AllyColor     = Color3.fromRGB(86, 148, 240),
+    ArrowColor    = Color3.fromRGB(255, 230, 120),
+    LKLColor      = Color3.fromRGB(255, 200, 60),
+    SoundColor    = Color3.fromRGB(120, 220, 255),
+    -- camera
+    FOVChanger = false,
+    FOVValue   = 80,
+    -- recoil macro
+    MacroEnabled  = false,
+    MacroStrength = 12,
+    MacroRamp     = 0.4,
+    MacroSmooth   = 8,
+    MacroPerWeapon = false,
+    MacroWeaponSel = "R4C",
+    WeaponStrength = {},
+    WeaponStrengthManual = {},
+    -- recoil dampener
+    DampEnabled  = false,
+    DampStrength = 60,
+    -- triggerbot
+    TrigEnabled   = false,
+    TrigMode      = "Hold",
+    TrigPart      = "Head",
+    TrigFOV       = 12,
+    TrigDelayMin  = 30,
+    TrigDelayMax  = 120,
+    TrigTapCool   = 150,
+    -- skin changer
+    SkinChanger   = false,
+    SkinWeaponSel = "Auto",
+    SkinSel       = nil,
+    -- lighting
+    Fullbright = false,
+    NoShadows  = false,
+    NoFog      = false,
+    NoTextures = false,
+    NoWalkAnim = false,
+}
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Drawings
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local fovCircle = Drawing.new("Circle")
+fovCircle.Thickness = 1
+fovCircle.NumSides = 64
+fovCircle.Filled = false
+fovCircle.Visible = false
+
+local espPool = {} -- [model] = { box, name, dist, wpn, hpBg, hpFill, tracer }
+
+local function newDrawing(kind, props)
+    local d = Drawing.new(kind)
+    for k, v in props do d[k] = v end
+    return d
+end
+
+local function poolFor(model)
+    local pool = espPool[model]
+    if not pool then
+        pool = {
+            box     = newDrawing("Square", { Thickness = 1, Filled = false, Visible = false }),
+            name    = newDrawing("Text",   { Size = 14, Center = true, Outline = true, Visible = false }),
+            dist    = newDrawing("Text",   { Size = 12, Center = true, Outline = true, Visible = false }),
+            wpn     = newDrawing("Text",   { Size = 12, Center = true, Outline = true, Visible = false }),
+            hpBg    = newDrawing("Square", { Thickness = 1, Filled = true, Visible = false }),
+            hpFill  = newDrawing("Square", { Thickness = 1, Filled = true, Visible = false }),
+            tracer  = newDrawing("Line",   { Thickness = 1, Visible = false }),
+            arrow   = newDrawing("Triangle", { Thickness = 1, Filled = true, Visible = false }),
+            corner  = {},
+            skeleton = {},
+        }
+        espPool[model] = pool
+    end
+    return pool
+end
+
+local function releasePool(model)
+    local pool = espPool[model]
+    if not pool then return end
+    for _, key in { "box", "name", "dist", "wpn", "hpBg", "hpFill", "tracer", "arrow" } do
+        if pool[key] then pcall(function() pool[key]:Remove() end) end
+    end
+    for _, group in { "corner", "skeleton" } do
+        for _, d in pool[group] or {} do pcall(function() d:Remove() end) end
+    end
+    espPool[model] = nil
+end
+
+-- Neon chams: recolor body parts with neon material. Renders with normal depth,
+-- so walls occlude them naturally (vis-only). Originals saved and restored.
+local neonSaved = {} -- [model] = { [part] = { mat, col } }
+
+local function restoreNeon(model)
+    local saved = neonSaved[model]
+    if not saved then return end
+    for part, orig in saved do
+        if part and part.Parent then
+            pcall(function()
+                part.Material = orig.mat
+                part.Color = orig.col
+            end)
+        end
+    end
+    neonSaved[model] = nil
+end
+
+local function updateNeon(model, color)
+    if not State.ESPNeon then
+        restoreNeon(model)
+        return
+    end
+    local saved = neonSaved[model]
+    if not saved then
+        saved = {}
+        neonSaved[model] = saved
+    end
+    for _, p in model:GetDescendants() do
+        if p:IsA("BasePart") then
+            local orig = saved[p]
+            if not orig then
+                orig = { mat = p.Material, col = p.Color }
+                saved[p] = orig
+            end
+            pcall(function()
+                p.Material = Enum.Material.Neon
+                p.Color = color
+            end)
+        end
+    end
+end
+
+-- Viewmodel chams: same treatment on the first-person viewmodel (lives in Camera)
+local vmSaved = {} -- [viewmodel] = { [part] = { mat, col } }
+
+local function restoreVm(model)
+    local saved = vmSaved[model]
+    if not saved then return end
+    for part, orig in saved do
+        if part and part.Parent then
+            pcall(function()
+                part.Material = orig.mat
+                part.Color = orig.col
+            end)
+        end
+    end
+    vmSaved[model] = nil
+end
+
+-- Finds the first-person viewmodel MODEL. It is a real 3D model rendered inside
+-- a ViewportFrame gui (WorldModel) that only exists while a gun is equipped.
+-- Menu preview guis also contain WorldModels, so we never grab those:
+-- we require a Viewmodel*-named model, or one holding the held weapon's *_Root part.
+local function findViewmodel(weaponPrefix)
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        for _, gui in pg:GetChildren() do
+            if gui:IsA("ScreenGui") then
+                for _, d in gui:GetDescendants() do
+                    if d:IsA("WorldModel") then
+                        for _, m in d:GetChildren() do
+                            if m:IsA("Model") and (string.find(m.Name, "Viewmodel", 1, true)
+                                or string.find(m.Name, "ViewModel", 1, true)) then
+                                return m
+                            end
+                        end
+                        if weaponPrefix then
+                            for _, m in d:GetChildren() do
+                                if m:IsA("Model") and m:FindFirstChild(weaponPrefix .. "_Root") then
+                                    return m
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    -- fallback: workspace camera
+    for _, d in Camera:GetChildren() do
+        if d:IsA("Model") and (string.find(d.Name, "ViewModel", 1, true) or string.find(d.Name, "Viewmodel", 1, true)) then
+            return d
+        end
+    end
+    return nil
+end
+
+local function updateViewmodelChams()
+    if not State.VMNeon then
+        for m in vmSaved do restoreVm(m) end
+        return
+    end
+    local vm = findViewmodel()
+    if not vm then
+        for m in vmSaved do restoreVm(m) end
+        return
+    end
+    -- clean up stale entries (viewmodel rebuilt on weapon change)
+    for m in vmSaved do
+        if m ~= vm then restoreVm(m) end
+    end
+    local saved = vmSaved[vm]
+    if not saved then
+        saved = {}
+        vmSaved[vm] = saved
+    end
+    for _, p in vm:GetDescendants() do
+        if p:IsA("BasePart") then
+            local orig = saved[p]
+            if not orig then
+                orig = { mat = p.Material, col = p.Color }
+                saved[p] = orig
+            end
+            pcall(function()
+                p.Material = Enum.Material.Neon
+                p.Color = State.VMNeonColor
+            end)
+        end
+    end
+end
+
+-- Viewmodel offset: nudges the viewmodel root in view space each frame.
+local vmOffBase, vmOffApplied, vmOffRoot = nil, nil, nil
+
+local function findVmRoot(vm, weaponPrefix)
+    if weaponPrefix then
+        local named = vm:FindFirstChild(weaponPrefix .. "_Root")
+        if named and named:IsA("BasePart") then return named end
+    end
+    for _, p in vm:GetDescendants() do
+        if p:IsA("BasePart") and string.find(p.Name, "Root", 1, true) then return p end
+    end
+    return vm.PrimaryPart
+end
+
+local function applyViewmodelOffset(weaponPrefix)
+    if not State.VMOffset then
+        if vmOffApplied and vmOffBase and vmOffRoot and vmOffRoot.Parent then
+            pcall(function() vmOffRoot.CFrame = vmOffBase end)
+        end
+        vmOffBase, vmOffApplied, vmOffRoot = nil, nil, nil
+        return
+    end
+    local vm = findViewmodel()
+    if not vm then
+        vmOffBase, vmOffApplied, vmOffRoot = nil, nil, nil
+        return
+    end
+    local root = findVmRoot(vm, weaponPrefix)
+    if not root then
+        vmOffBase, vmOffApplied, vmOffRoot = nil, nil, nil
+        return
+    end
+    if root ~= vmOffRoot then
+        vmOffRoot = root
+        vmOffBase = nil
+        vmOffApplied = nil
+    end
+    local cf = root.CFrame
+    if vmOffApplied and (cf.Position - vmOffApplied.Position).Magnitude < 0.001 then
+        -- game didn't rewrite the root this frame; restore base, re-apply
+        cf = vmOffBase
+    else
+        vmOffBase = cf
+    end
+    local newCf = cf * CFrame.new(State.VMOffX, State.VMOffY, State.VMOffZ)
+    root.CFrame = newCf
+    vmOffApplied = newCf
+end
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Sound ESP watcher (passive event listeners on the game's own Sound instances)
+-- RoSiege parents 3D sounds to muzzle attachments / body parts and mutes sounds
+-- from fog-hidden players via Volume = 0, which we use as an audibility filter.
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local lklEntries = {}  -- [model] = { pos, at, name, topY, botY, hpFrac, joints }
+local lklPool = {}     -- [model] = full ghost ESP drawings
+local lklArrowPool = {} -- [model] = Triangle pointing at last known pos
+local seenModels = {}  -- [model] = true this frame
+local soundPool = {}   -- array of { circ, txt }
+local soundEvents = {} -- { pos, at, label }
+local soundWatchConns = {}
+local soundLastRec = setmetatable({}, { __mode = "k" })
+
+local function soundLabel(name)
+    local n = string.lower(name)
+    if string.find(n, "running") then return "Footsteps" end
+    if string.find(n, "gunfxshot") then return "Gunshot" end
+    if string.find(n, "flyby") then return "Flyby" end
+    if string.find(n, "climb") then return "Climbing" end
+    if string.find(n, "died") then return "Death" end
+    if string.find(n, "landing") then return "Landing" end
+    if string.find(n, "jumping") then return "Jump" end
+    return string.sub(name, 1, 16)
+end
+
+local function recordSound(snd, minGap)
+    if not snd.Playing then return end
+    local muted = snd.Volume < 0.05
+    if muted and not State.SoundThroughFog then return end
+    local parent = snd.Parent
+    local pos
+    if parent and parent:IsA("BasePart") then
+        pos = parent.Position
+    elseif parent and parent:IsA("Attachment") then
+        pos = parent.WorldPosition
+    elseif parent and parent:IsA("Model") then
+        local pp = parent.PrimaryPart or parent:FindFirstChildWhichIsA("BasePart")
+        pos = pp and pp.Position or nil
+    end
+    if not pos then return end
+    local now = os.clock()
+    if soundLastRec[snd] and (now - soundLastRec[snd]) < (minGap or 0.75) then return end
+    soundLastRec[snd] = now
+    local label = soundLabel(snd.Name)
+    if muted then label = label .. " (fog)" end
+    table.insert(soundEvents, { pos = pos, at = now, label = label })
+    if #soundEvents > 40 then table.remove(soundEvents, 1) end
+end
+
+local function watchSound(snd)
+    if soundWatchConns[snd] then return end
+    local conns = {}
+    local check = function() recordSound(snd) end
+    pcall(function()
+        conns[1] = snd:GetPropertyChangedSignal("Playing"):Connect(check)
+        conns[2] = snd:GetPropertyChangedSignal("Volume"):Connect(check)
+    end)
+    soundWatchConns[snd] = conns
+end
+
+for _, d in workspace:GetDescendants() do
+    if d:IsA("Sound") then watchSound(d) end
+end
+local soundAddedConn = workspace.DescendantAdded:Connect(function(d)
+    if d:IsA("Sound") then watchSound(d) end
+end)
+
+-- Looping positional sounds (footsteps/climbing/swimming) refresh on a cadence
+-- while audible, so walkers produce repeated markers like real footsteps.
+local soundSweepConn = RunService.Heartbeat:Connect(function()
+    for snd in soundWatchConns do
+        pcall(function()
+            if snd.Playing and (snd.Volume >= 0.05 or State.SoundThroughFog) then
+                local n = string.lower(snd.Name)
+                if string.find(n, "running", 1, true) or string.find(n, "climb", 1, true)
+                    or string.find(n, "swim", 1, true) then
+                    recordSound(snd, 0.4)
+                end
+            end
+        end)
+    end
+end)
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Aim assist (input injection - consistent with the game's own input pipeline)
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local currentTargetName = "-"
+local aimTargetModel = nil
+local acquireAt = nil
+
+local function findAimTarget()
+    local best, bestScore
+    local center = Camera.ViewportSize / 2
+    eachTarget(function(model, hum)
+        local part = getAimPart(model, State.AimPart)
+        if not part or not part:IsA("BasePart") then return end
+        local pos = part.Position
+        if State.AimPrediction > 0 then
+            local hrp = model:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                pos += hrp.AssemblyLinearVelocity * State.AimPrediction
+            end
+        end
+        local vp, onScreen = Camera:WorldToViewportPoint(pos)
+        if not onScreen then return end
+        local dx, dy = vp.X - center.X, vp.Y - center.Y
+        local distPx = math.sqrt(dx * dx + dy * dy)
+        if distPx > State.AimFOV then return end
+        if State.AimVisCheck and not isVisible(model, part) then return end
+        if not bestScore or distPx < bestScore then
+            best = { dx = dx, dy = dy, part = part, model = model }
+            bestScore = distPx
+            local owner = BodyIndex.ownerOf(model)
+            currentTargetName = owner and owner.DisplayName or model.Name
+        end
+    end, false)
+    return best
+end
+
+local function aimStep()
+    if State.AimEnabled and State.ShowFOV then
+        local vp = Camera.ViewportSize
+        fovCircle.Position = Vector2.new(vp.X / 2, vp.Y / 2)
+        fovCircle.Radius = State.AimFOV
+        fovCircle.Color = State.FOVColor
+        fovCircle.Visible = true
+    else
+        fovCircle.Visible = false
+    end
+
+    if not State.AimEnabled then
+        currentTargetName = "-"
+        aimTargetModel = nil
+        acquireAt = nil
+        return
+    end
+    if State.AimOnKeyOnly and not Options.AimKey:GetState() then
+        -- released the key: next acquisition gets a fresh reaction roll
+        aimTargetModel = nil
+        acquireAt = nil
+        return
+    end
+    if UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCenter then return end
+
+    local target = findAimTarget()
+    if not target then return end
+
+    -- humanize: random reaction delay whenever the target changes (or aim restarts)
+    local now = os.clock()
+    if target.model ~= aimTargetModel then
+        aimTargetModel = target.model
+        local lo = math.min(State.ReactMin, State.ReactMax)
+        local hi = math.max(State.ReactMin, State.ReactMax)
+        acquireAt = now + (lo + math.random() * (hi - lo)) / 1000
+    end
+    if acquireAt and now < acquireAt then return end
+
+    local move = 1 / math.max(State.AimSmoothing, 1)
+    local mx, my = target.dx * move, target.dy * move
+    if math.abs(mx) < 0.05 then mx = 0 end
+    if math.abs(my) < 0.05 then my = 0 end
+    if mx ~= 0 or my ~= 0 then
+        mousemoverel(mx, my)
+    end
+end
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Draws an edge triangle pointing toward a world position (shared by live and
+-- last-known arrows).
+local function drawArrowAt(pool, worldPos, color, vp, center)
+    local vpPos = Camera:WorldToViewportPoint(worldPos)
+    local dir = Vector2.new(vpPos.X, vpPos.Y) - center
+    if vpPos.Z < 0 then dir = -dir end
+    local dx, dy = dir.X, dir.Y
+    if math.abs(dx) < 1 then dx = 1 end
+    if math.abs(dy) < 1 then dy = 1 end
+    local margin = 46
+    local scale = math.min((center.X - margin) / math.abs(dx), (center.Y - margin) / math.abs(dy))
+    local tipX, tipY = center.X + dx * scale, center.Y + dy * scale
+    local ang = math.atan2(dy, dx)
+    local size = 11
+    local a1, a2 = ang + math.rad(150), ang - math.rad(150)
+    pool.PointA = Vector2.new(tipX, tipY)
+    pool.PointB = Vector2.new(tipX + math.cos(a1) * size, tipY + math.sin(a1) * size)
+    pool.PointC = Vector2.new(tipX + math.cos(a2) * size, tipY + math.sin(a2) * size)
+    pool.Color = color
+    pool.Visible = true
+end
+
+-- ESP loop
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local R6_PARTS = { "Head", "Torso", "Right Arm", "Left Arm", "Right Leg", "Left Leg" }
+
+local function bodyBounds(model) -- returns bottom & top world Y of the rig
+    local minY, maxY = math.huge, -math.huge
+    for _, name in R6_PARTS do
+        local p = model:FindFirstChild(name)
+        if p and p:IsA("BasePart") then
+            minY = math.min(minY, p.Position.Y - p.Size.Y * 0.5)
+            maxY = math.max(maxY, p.Position.Y + p.Size.Y * 0.5)
+        end
+    end
+    if minY == math.huge then return nil end
+    return minY, maxY
+end
+
+local function onScreenVp(p, vp)
+    return p.Z > 0 and p.X > -64 and p.X < vp.X + 64 and p.Y > -64 and p.Y < vp.Y + 64
+end
+
+-- R6 skeleton: head->torso spine + two segments per limb (shoulder/hip -> joint -> end)
+local function skeletonJoints(model)
+    local head = getHead(model)
+    local torso = model:FindFirstChild("Torso")
+    if not head or not torso then return nil end
+    local joints = { { head.Position, torso.Position } }
+    for _, name in { "Right Arm", "Left Arm", "Right Leg", "Left Leg" } do
+        local p = model:FindFirstChild(name)
+        if p and p:IsA("BasePart") then
+            local up = p.CFrame.UpVector
+            local half = p.Size.Y * 0.5
+            local top = p.Position + up * half
+            local bottom = p.Position - up * half
+            joints[#joints + 1] = { torso.Position, top }
+            joints[#joints + 1] = { top, bottom }
+        end
+    end
+    return joints -- up to 9 bone lines
+end
+
+local function espStep()
+    if not State.ESPEnabled then
+        for model in espPool do releasePool(model) end
+        for model in neonSaved do restoreNeon(model) end
+        for _, pool in lklPool do
+            pool.box.Visible = false
+            pool.name.Visible = false
+            pool.dist.Visible = false
+            pool.hpBg.Visible = false
+            pool.hpFill.Visible = false
+            pool.tracer.Visible = false
+            for _, ln in pool.corner do ln.Visible = false end
+            for _, ln in pool.skeleton do ln.Visible = false end
+        end
+        for _, pool in soundPool do pool.circ.Visible = false pool.txt.Visible = false end
+        -- neon chams keep working even with the ESP master toggle off
+        if State.ESPNeon then
+            eachTarget(function(model, hum, ally)
+                updateNeon(model, ally and State.AllyColor or State.NeonColor)
+            end, State.ShowAllies)
+            for model in neonSaved do
+                if not model.Parent then restoreNeon(model) end
+            end
+        end
+        for _, arrow in lklArrowPool do arrow.Visible = false end
+        table.clear(seenModels)
+        return
+    end
+
+    table.clear(seenModels)
+
+    -- drop entries whose model vanished (fog removal / death)
+    for model in espPool do
+        if not model.Parent then
+            releasePool(model)
+            restoreNeon(model)
+        end
+    end
+
+    local vp = Camera.ViewportSize
+    local alive = {}
+
+    eachTarget(function(model, hum, ally)
+        local owner = BodyIndex.ownerOf(model)
+        local hrp = model:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+
+        -- last-known-position tracking (refreshed while the fog shows them)
+        seenModels[model] = true
+        local entry = lklEntries[model]
+        if not entry then
+            entry = { pos = hrp.Position, at = os.clock(), name = owner and owner.DisplayName or model.Name }
+            lklEntries[model] = entry
+        end
+        entry.pos = hrp.Position
+        entry.at = os.clock()
+        entry.hpFrac = math.clamp(hum.Health / math.max(hum.MaxHealth, Rules.HealthFor(hum) or 0, 100), 0, 1)
+        local lklMinY, lklMaxY = bodyBounds(model)
+        if lklMinY then
+            entry.botY = lklMinY
+            entry.topY = lklMaxY
+        end
+        if State.ESPLKL then
+            entry.joints = skeletonJoints(model)
+        end
+
+        -- per-element colors (enemies); teammates render in the Ally color
+        local boxC  = ally and State.AllyColor or State.BoxColor
+        local nameC = ally and State.AllyColor or State.NameColor
+        local distC = ally and State.AllyColor or State.DistColor
+        local wpnC  = ally and State.AllyColor or State.WpnColor
+        local tracC = ally and State.AllyColor or State.ESPTracerColor
+        local skelC = ally and State.AllyColor or State.SkeletonColor
+        local arrowC = ally and State.AllyColor or State.ArrowColor
+
+        local center = vp / 2
+        local _, onScreen = Camera:WorldToViewportPoint(hrp.Position)
+        local pool = poolFor(model)
+
+        -- off-screen arrow (also works beyond MaxDist)
+        if not onScreen then
+            if State.ESPArrows then
+                drawArrowAt(pool.arrow, hrp.Position, arrowC, vp, center)
+            else
+                pool.arrow.Visible = false
+            end
+            return
+        end
+        pool.arrow.Visible = false
+
+        local dist = (Camera.CFrame.Position - hrp.Position).Magnitude
+        local distM = dist / STUDS_PER_METRE
+        if distM > State.ESPMaxDist then return end
+
+        local minY, maxY = bodyBounds(model)
+        if not minY then return end
+
+        local topVp = Camera:WorldToViewportPoint(Vector3.new(hrp.Position.X, maxY, hrp.Position.Z))
+        local botVp = Camera:WorldToViewportPoint(Vector3.new(hrp.Position.X, minY, hrp.Position.Z))
+
+        local boxH = math.abs(botVp.Y - topVp.Y)
+        if boxH < 4 then return end
+        local boxW = boxH * 0.62
+        local cx = (topVp.X + botVp.X) / 2
+        local cy = (topVp.Y + botVp.Y) / 2
+        local x0, y0 = cx - boxW / 2, cy - boxH / 2
+
+        alive[model] = true
+
+        -- neon chams (applied even when box rendering is off)
+        updateNeon(model, ally and State.AllyColor or State.NeonColor)
+
+        -- box: full outline or corner style
+        if State.ESPBoxes then
+            if State.BoxStyle == "Corner" then
+                pool.box.Visible = false
+                local cl = math.min(boxW, boxH) * 0.25
+                while #pool.corner < 8 do
+                    pool.corner[#pool.corner + 1] = newDrawing("Line", { Thickness = 1, Visible = false })
+                end
+                local corners = {
+                    { x0, y0, x0 + cl, y0 }, { x0, y0, x0, y0 + cl },
+                    { x0 + boxW, y0, x0 + boxW - cl, y0 }, { x0 + boxW, y0, x0 + boxW, y0 + cl },
+                    { x0, y0 + boxH, x0 + cl, y0 + boxH }, { x0, y0 + boxH, x0, y0 + boxH - cl },
+                    { x0 + boxW, y0 + boxH, x0 + boxW - cl, y0 + boxH },
+                    { x0 + boxW, y0 + boxH, x0 + boxW, y0 + boxH - cl },
+                }
+                for i = 1, 8 do
+                    local c = corners[i]
+                    local ln = pool.corner[i]
+                    ln.From = Vector2.new(c[1], c[2])
+                    ln.To = Vector2.new(c[3], c[4])
+                    ln.Color = boxC
+                    ln.Visible = true
+                end
+            else
+                for _, ln in pool.corner do ln.Visible = false end
+                pool.box.Size = Vector2.new(boxW, boxH)
+                pool.box.Position = Vector2.new(x0, y0)
+                pool.box.Color = boxC
+                pool.box.Visible = true
+            end
+        else
+            pool.box.Visible = false
+            for _, ln in pool.corner do ln.Visible = false end
+        end
+
+        -- health bar: fixed green -> red gradient (armor tiers give 100/110/125 HP)
+        local maxHP = math.max(hum.MaxHealth, Rules.HealthFor(hum) or 0, 100)
+        local frac = math.clamp(hum.Health / maxHP, 0, 1)
+        if State.ESPHealth then
+            local barW = 3
+            pool.hpBg.Size = Vector2.new(barW, boxH)
+            pool.hpBg.Position = Vector2.new(x0 - barW - 3, y0)
+            pool.hpBg.Color = Color3.fromRGB(10, 10, 10)
+            pool.hpBg.Transparency = 0.35
+            pool.hpBg.Visible = true
+            pool.hpFill.Size = Vector2.new(barW, boxH * frac)
+            pool.hpFill.Position = Vector2.new(x0 - barW - 3, y0 + boxH * (1 - frac))
+            pool.hpFill.Color = Color3.fromRGB(math.floor(255 * (1 - frac)), math.floor(255 * frac), 0)
+            pool.hpFill.Visible = true
+        else
+            pool.hpBg.Visible = false
+            pool.hpFill.Visible = false
+        end
+
+        local labelY = y0 - 16
+        if State.ESPNames then
+            pool.name.Text = owner and owner.DisplayName or model.Name
+            pool.name.Position = Vector2.new(cx, labelY)
+            pool.name.Color = nameC
+            pool.name.Visible = true
+            labelY -= 15
+        else
+            pool.name.Visible = false
+        end
+        if State.ESPWeapon then
+            local wpn = model:GetAttribute("Weapon3P") or model:GetAttribute("Weapon")
+            pool.wpn.Text = wpn and tostring(wpn) or ""
+            pool.wpn.Position = Vector2.new(cx, labelY)
+            pool.wpn.Color = wpnC
+            pool.wpn.Visible = wpn ~= nil
+        else
+            pool.wpn.Visible = false
+        end
+        if State.ESPDistance then
+            pool.dist.Text = string.format("%dm", distM)
+            pool.dist.Position = Vector2.new(cx, y0 + boxH + 2)
+            pool.dist.Color = distC
+            pool.dist.Visible = true
+        else
+            pool.dist.Visible = false
+        end
+        if State.ESPTracers then
+            pool.tracer.From = Vector2.new(center.X, vp.Y)
+            pool.tracer.To = Vector2.new(cx, y0 + boxH)
+            pool.tracer.Color = tracC
+            pool.tracer.Visible = true
+        else
+            pool.tracer.Visible = false
+        end
+
+        -- skeleton (R6 joint lines, combat.cc style)
+        if State.ESPSkeleton then
+            local joints = skeletonJoints(model)
+            local lines = pool.skeleton
+            if joints then
+                while #lines < #joints do
+                    lines[#lines + 1] = newDrawing("Line", { Thickness = State.SkeletonThick, Visible = false })
+                end
+                for i = 1, #joints do
+                    local a = Camera:WorldToViewportPoint(joints[i][1])
+                    local b = Camera:WorldToViewportPoint(joints[i][2])
+                    local ln = lines[i]
+                    if onScreenVp(a, vp) or onScreenVp(b, vp) then
+                        ln.From = Vector2.new(a.X, a.Y)
+                        ln.To = Vector2.new(b.X, b.Y)
+                        ln.Color = skelC
+                        ln.Thickness = State.SkeletonThick
+                        ln.Visible = true
+                    else
+                        ln.Visible = false
+                    end
+                end
+                for i = #joints + 1, #lines do lines[i].Visible = false end
+            else
+                for _, ln in lines do ln.Visible = false end
+            end
+        else
+            for _, ln in pool.skeleton do ln.Visible = false end
+        end
+
+    end, State.ShowAllies)
+
+    -- last known locations (rendered like the normal ESP, in the LKL color)
+    local now = os.clock()
+    local center = vp / 2
+    local expiredLkl = {}
+    for model, entry in lklEntries do
+        local expired = (now - entry.at) > State.LKLDur
+        if expired then
+            table.insert(expiredLkl, model)
+            local pool = lklPool[model]
+            if pool then
+                for _, key in { "box", "name", "dist", "hpBg", "hpFill", "tracer" } do
+                    pcall(function() pool[key]:Remove() end)
+                end
+                for _, group in { "corner", "skeleton" } do
+                    for _, d in pool[group] or {} do pcall(function() d:Remove() end) end
+                end
+                lklPool[model] = nil
+            end
+            local arrow = lklArrowPool[model]
+            if arrow then arrow:Remove() lklArrowPool[model] = nil end
+        elseif State.ESPLKL and not seenModels[model] and entry.topY then
+            local pool = lklPool[model]
+            if not pool then
+                pool = {
+                    box      = newDrawing("Square", { Thickness = 1, Filled = false, Visible = false }),
+                    name     = newDrawing("Text", { Size = 14, Center = true, Outline = true, Visible = false }),
+                    dist     = newDrawing("Text", { Size = 12, Center = true, Outline = true, Visible = false }),
+                    hpBg     = newDrawing("Square", { Thickness = 1, Filled = true, Visible = false }),
+                    hpFill   = newDrawing("Square", { Thickness = 1, Filled = true, Visible = false }),
+                    tracer   = newDrawing("Line", { Thickness = 1, Visible = false }),
+                    corner   = {},
+                    skeleton = {},
+                }
+                lklPool[model] = pool
+            end
+
+            local topVp = Camera:WorldToViewportPoint(Vector3.new(entry.pos.X, entry.topY, entry.pos.Z))
+            local botVp = Camera:WorldToViewportPoint(Vector3.new(entry.pos.X, entry.botY, entry.pos.Z))
+            local boxH = math.abs(botVp.Y - topVp.Y)
+            local onScreen = topVp.Z > 0 or botVp.Z > 0
+
+            if boxH >= 4 and onScreen then
+                local boxW = boxH * 0.62
+                local cx = (topVp.X + botVp.X) / 2
+                local x0, y0 = cx - boxW / 2, (topVp.Y + botVp.Y) / 2 - boxH / 2
+
+                -- box (same full/corner style as the normal ESP)
+                if State.ESPBoxes then
+                    if State.BoxStyle == "Corner" then
+                        pool.box.Visible = false
+                        local cl = math.min(boxW, boxH) * 0.25
+                        while #pool.corner < 8 do
+                            pool.corner[#pool.corner + 1] = newDrawing("Line", { Thickness = 1, Visible = false })
+                        end
+                        local corners = {
+                            { x0, y0, x0 + cl, y0 }, { x0, y0, x0, y0 + cl },
+                            { x0 + boxW, y0, x0 + boxW - cl, y0 }, { x0 + boxW, y0, x0 + boxW, y0 + cl },
+                            { x0, y0 + boxH, x0 + cl, y0 + boxH }, { x0, y0 + boxH, x0, y0 + boxH - cl },
+                            { x0 + boxW, y0 + boxH, x0 + boxW - cl, y0 + boxH },
+                            { x0 + boxW, y0 + boxH, x0 + boxW, y0 + boxH - cl },
+                        }
+                        for i = 1, 8 do
+                            local c = corners[i]
+                            local ln = pool.corner[i]
+                            ln.From = Vector2.new(c[1], c[2])
+                            ln.To = Vector2.new(c[3], c[4])
+                            ln.Color = State.LKLColor
+                            ln.Visible = true
+                        end
+                    else
+                        for _, ln in pool.corner do ln.Visible = false end
+                        pool.box.Size = Vector2.new(boxW, boxH)
+                        pool.box.Position = Vector2.new(x0, y0)
+                        pool.box.Color = State.LKLColor
+                        pool.box.Visible = true
+                    end
+                else
+                    pool.box.Visible = false
+                    for _, ln in pool.corner do ln.Visible = false end
+                end
+
+                -- health bar at last known HP (green -> red)
+                if State.ESPHealth then
+                    local frac = entry.hpFrac or 1
+                    local barW = 3
+                    pool.hpBg.Size = Vector2.new(barW, boxH)
+                    pool.hpBg.Position = Vector2.new(x0 - barW - 3, y0)
+                    pool.hpBg.Color = Color3.fromRGB(10, 10, 10)
+                    pool.hpBg.Transparency = 0.35
+                    pool.hpBg.Visible = true
+                    pool.hpFill.Size = Vector2.new(barW, boxH * frac)
+                    pool.hpFill.Position = Vector2.new(x0 - barW - 3, y0 + boxH * (1 - frac))
+                    pool.hpFill.Color = Color3.fromRGB(math.floor(255 * (1 - frac)), math.floor(255 * frac), 0)
+                    pool.hpFill.Visible = true
+                else
+                    pool.hpBg.Visible = false
+                    pool.hpFill.Visible = false
+                end
+
+                -- name + age, distance
+                if State.ESPNames then
+                    pool.name.Text = string.format("%s %.0fs", entry.name, now - entry.at)
+                    pool.name.Position = Vector2.new(cx, y0 - 16)
+                    pool.name.Color = State.LKLColor
+                    pool.name.Visible = true
+                else
+                    pool.name.Visible = false
+                end
+                if State.ESPDistance then
+                    local distM = (Camera.CFrame.Position - entry.pos).Magnitude / STUDS_PER_METRE
+                    pool.dist.Text = string.format("%dm", distM)
+                    pool.dist.Position = Vector2.new(cx, y0 + boxH + 2)
+                    pool.dist.Color = State.LKLColor
+                    pool.dist.Visible = true
+                else
+                    pool.dist.Visible = false
+                end
+
+                -- tracer
+                if State.ESPTracers then
+                    pool.tracer.From = Vector2.new(vp.X / 2, vp.Y)
+                    pool.tracer.To = Vector2.new(cx, y0 + boxH)
+                    pool.tracer.Color = State.LKLColor
+                    pool.tracer.Visible = true
+                else
+                    pool.tracer.Visible = false
+                end
+
+                -- skeleton at last known pose
+                if State.ESPSkeleton and entry.joints then
+                    local lines = pool.skeleton
+                    while #lines < #entry.joints do
+                        lines[#lines + 1] = newDrawing("Line", { Thickness = State.SkeletonThick, Visible = false })
+                    end
+                    for i = 1, #entry.joints do
+                        local a = Camera:WorldToViewportPoint(entry.joints[i][1])
+                        local b = Camera:WorldToViewportPoint(entry.joints[i][2])
+                        local ln = lines[i]
+                        if onScreenVp(a, vp) or onScreenVp(b, vp) then
+                            ln.From = Vector2.new(a.X, a.Y)
+                            ln.To = Vector2.new(b.X, b.Y)
+                            ln.Color = State.LKLColor
+                            ln.Thickness = State.SkeletonThick
+                            ln.Visible = true
+                        else
+                            ln.Visible = false
+                        end
+                    end
+                    for i = #entry.joints + 1, #lines do lines[i].Visible = false end
+                else
+                    for _, ln in pool.skeleton do ln.Visible = false end
+                end
+            else
+                pool.box.Visible = false
+                pool.name.Visible = false
+                pool.dist.Visible = false
+                pool.hpBg.Visible = false
+                pool.hpFill.Visible = false
+                pool.tracer.Visible = false
+                for _, ln in pool.corner do ln.Visible = false end
+                for _, ln in pool.skeleton do ln.Visible = false end
+            end
+        else
+            local pool = lklPool[model]
+            if pool then
+                pool.box.Visible = false
+                pool.name.Visible = false
+                pool.dist.Visible = false
+                pool.hpBg.Visible = false
+                pool.hpFill.Visible = false
+                pool.tracer.Visible = false
+                for _, ln in pool.corner do ln.Visible = false end
+                for _, ln in pool.skeleton do ln.Visible = false end
+            end
+        end
+
+        -- last-known arrow: points at the stale position while the fighter is hidden
+        local arrow = lklArrowPool[model]
+        if State.ESPArrows and not expired and not seenModels[model] then
+            if not arrow then
+                arrow = newDrawing("Triangle", { Thickness = 1, Filled = true, Visible = false })
+                lklArrowPool[model] = arrow
+            end
+            local sp, on = Camera:WorldToViewportPoint(entry.pos)
+            if not on and sp.Z ~= 0 then
+                drawArrowAt(arrow, entry.pos, State.LKLColor, vp, center)
+            else
+                arrow.Visible = false
+            end
+        elseif arrow then
+            arrow.Visible = false
+        end
+    end
+    for _, model in expiredLkl do
+        lklEntries[model] = nil
+    end
+
+    -- sound events
+    local slotIndex = 0
+    if State.ESPSound then
+        for _, ev in soundEvents do
+            local age = now - ev.at
+            if age > State.SoundDur then continue end
+            slotIndex += 1
+            if slotIndex > 24 then break end
+            local pool = soundPool[slotIndex]
+            if not pool then
+                pool = {
+                    circ = newDrawing("Circle", { Thickness = 1, Filled = false, NumSides = 24, Radius = 9, Visible = false }),
+                    txt  = newDrawing("Text", { Size = 12, Center = true, Outline = true, Visible = false }),
+                }
+                soundPool[slotIndex] = pool
+            end
+            local sp, on = Camera:WorldToViewportPoint(ev.pos)
+            if on and sp.Z > 0 then
+                pool.circ.Position = Vector2.new(sp.X, sp.Y)
+                pool.circ.Radius = 9
+                pool.circ.Color = State.SoundColor
+                pool.circ.Visible = true
+                pool.txt.Text = string.format("%s %.0fs", ev.label, age)
+                pool.txt.Position = Vector2.new(sp.X, sp.Y - 16)
+                pool.txt.Color = State.SoundColor
+                pool.txt.Visible = true
+            else
+                pool.circ.Visible = false
+                pool.txt.Visible = false
+            end
+        end
+    end
+    for i = slotIndex + 1, #soundPool do
+        local pool = soundPool[i]
+        if pool then pool.circ.Visible = false pool.txt.Visible = false end
+    end
+
+    -- hide drawings for bodies that are no longer rendered
+    for model, pool in espPool do
+        if not alive[model] then
+            pool.box.Visible = false
+            pool.name.Visible = false
+            pool.dist.Visible = false
+            pool.wpn.Visible = false
+            pool.hpBg.Visible = false
+            pool.hpFill.Visible = false
+            pool.tracer.Visible = false
+            pool.arrow.Visible = false
+            for _, ln in pool.corner do ln.Visible = false end
+            for _, ln in pool.skeleton do ln.Visible = false end
+        end
+    end
+end
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Recoil dampener (VISUAL, experimental)
+-- Detects shots from the FirstPersonAmmo GUI (zero hooks), then cancels a fraction
+-- of the measured upward camera drift while firing. Pure camera math applied after
+-- the game's own camera update - never touches ShotLine/Recoil (both tamper-guarded).
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local dampBound = false
+local ammoWatch = nil
+local lastAmmo = nil
+local lastShotAt = 0
+local prevLookY = nil
+
+local function findAmmoCount()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local gui = pg and pg:FindFirstChild("FirstPersonAmmo")
+    if not gui then return nil end
+    for _, d in gui:GetDescendants() do
+        if d:IsA("TextLabel") and d.Visible and #d.Text > 0 then
+            local n = tonumber(d.Text:match("^(%d+)"))
+            if n then return n end
+        end
+    end
+    return nil
+end
+
+local function stopDampener()
+    if ammoWatch then ammoWatch:Disconnect() ammoWatch = nil end
+    if dampBound then
+        pcall(function() RunService:UnbindFromRenderStep("RSAuxDamp") end)
+        dampBound = false
+    end
+    prevLookY = nil
+    lastAmmo = nil
+end
+
+local function startDampener()
+    stopDampener()
+    if not State.DampEnabled then return end
+    ammoWatch = RunService.Heartbeat:Connect(function()
+        local ammo = findAmmoCount()
+        if ammo and lastAmmo and ammo < lastAmmo then
+            lastShotAt = os.clock()
+        end
+        if ammo then lastAmmo = ammo end
+    end)
+    RunService:BindToRenderStep("RSAuxDamp", Enum.RenderPriority.Camera.Value + 150, function(dt)
+        local look = Camera.CFrame.LookVector
+        if prevLookY then
+            local firing = (os.clock() - lastShotAt) < 0.25
+            if firing then
+                local dPitch = math.deg(math.asin(math.clamp(look.Y, -1, 1)) - math.asin(math.clamp(prevLookY, -1, 1)))
+                if dPitch > 0.01 then
+                    local strength = math.clamp(State.DampStrength, 0, 100) / 100
+                    Camera.CFrame *= CFrame.Angles(-math.rad(dPitch * strength), 0, 0)
+                end
+            end
+        end
+        prevLookY = look.Y
+    end)
+    dampBound = true
+end
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Triggerbot (input-based clicks; fires only when the crosshair rests on a visible enemy)
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local trigHeld = false
+local trigTargetModel = nil
+local trigAcquireAt = nil
+local trigLastTap = 0
+
+local function findTriggerTarget()
+    local best, bestScore
+    local center = Camera.ViewportSize / 2
+    eachTarget(function(model, hum)
+        local part = getAimPart(model, State.TrigPart)
+        if not part or not part:IsA("BasePart") then return end
+        local vp, onScreen = Camera:WorldToViewportPoint(part.Position)
+        if not onScreen then return end
+        local dx, dy = vp.X - center.X, vp.Y - center.Y
+        local distPx = math.sqrt(dx * dx + dy * dy)
+        if distPx > State.TrigFOV then return end
+        if not isVisible(model, part) then return end
+        if not bestScore or distPx < bestScore then
+            best, bestScore = model, distPx
+        end
+    end, false)
+    return best
+end
+
+local function triggerRelease()
+    if trigHeld then
+        pcall(mouse1release)
+        trigHeld = false
+    end
+end
+
+local function triggerStep()
+    if not State.TrigEnabled or UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
+        triggerRelease()
+        trigTargetModel = nil
+        return
+    end
+
+    local target = findTriggerTarget()
+    local now = os.clock()
+
+    if not target then
+        trigTargetModel = nil
+        if State.TrigMode == "Hold" then triggerRelease() end
+        return
+    end
+
+    -- humanized reaction on (re)acquisition
+    if target ~= trigTargetModel then
+        trigTargetModel = target
+        local lo = math.min(State.TrigDelayMin, State.TrigDelayMax) / 1000
+        local hi = math.max(State.TrigDelayMin, State.TrigDelayMax) / 1000
+        trigAcquireAt = now + lo + math.random() * (hi - lo)
+    end
+
+    if State.TrigMode == "Hold" then
+        if now >= trigAcquireAt and not trigHeld then
+            mouse1press()
+            trigHeld = true
+        end
+    else -- Tap
+        if now >= trigAcquireAt and (now - trigLastTap) >= State.TrigTapCool / 1000 then
+            mouse1click()
+            trigLastTap = now
+        end
+    end
+end
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Lighting: fullbright / no shadows / no fog / gray sky
+-- All client-side property writes; originals are restored on toggle-off and unload.
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local Lighting = game:GetService("Lighting")
+local savedLighting = { done = false }
+
+local function storeLighting()
+    if savedLighting.done then return end
+    savedLighting.done = true
+    savedLighting.Brightness = Lighting.Brightness
+    savedLighting.Ambient = Lighting.Ambient
+    savedLighting.OutdoorAmbient = Lighting.OutdoorAmbient
+    savedLighting.GlobalShadows = Lighting.GlobalShadows
+    savedLighting.FogEnd = Lighting.FogEnd
+    savedLighting.FogStart = Lighting.FogStart
+    savedLighting.atmos = {}
+    for _, d in Lighting:GetChildren() do
+        if d:IsA("Atmosphere") then
+            savedLighting.atmos[d] = d.Density
+        end
+    end
+end
+
+local function lightingStep()
+    if State.Fullbright then
+        Lighting.Brightness = 3
+        Lighting.Ambient = Color3.fromRGB(190, 190, 190)
+        Lighting.OutdoorAmbient = Color3.fromRGB(190, 190, 190)
+    end
+    if State.NoShadows then
+        Lighting.GlobalShadows = false
+    end
+    if State.NoFog then
+        Lighting.FogEnd = 100000
+        Lighting.FogStart = 100000
+        for _, d in Lighting:GetChildren() do
+            if d:IsA("Atmosphere") then
+                d.Density = 0
+            end
+        end
+    end
+end
+
+local function restoreLighting()
+    if not savedLighting.done then return end
+    if savedLighting.Brightness then Lighting.Brightness = savedLighting.Brightness end
+    if savedLighting.Ambient then Lighting.Ambient = savedLighting.Ambient end
+    if savedLighting.OutdoorAmbient then Lighting.OutdoorAmbient = savedLighting.OutdoorAmbient end
+    if savedLighting.GlobalShadows ~= nil then Lighting.GlobalShadows = savedLighting.GlobalShadows end
+    if savedLighting.FogEnd then Lighting.FogEnd = savedLighting.FogEnd end
+    if savedLighting.FogStart then Lighting.FogStart = savedLighting.FogStart end
+    for atmos, density in savedLighting.atmos do
+        if atmos.Parent then pcall(function() atmos.Density = density end) end
+    end
+    savedLighting = { done = false }
+end
+
+-- No textures: strip SurfaceAppearances / mesh textures / decals for flat colors.
+-- Originals are saved (SurfaceAppearance via clone) and restored on toggle-off.
+local texSaved = {}
+local texProcessed = setmetatable({}, { __mode = "k" })
+
+local function stripTextures()
+    for _, d in workspace:GetDescendants() do
+        if not texProcessed[d] then
+            texProcessed[d] = true
+            if d:IsA("SurfaceAppearance") then
+                texSaved[d] = { sa = d:Clone(), parent = d.Parent }
+                pcall(function() d:Destroy() end)
+            elseif d:IsA("Decal") then
+                texSaved[d] = { transparency = d.Transparency }
+                pcall(function() d.Transparency = 1 end)
+            elseif d:IsA("MeshPart") then
+                local entry = {}
+                if d.TextureID ~= "" then
+                    entry.textureId = d.TextureID
+                end
+                if d.Material ~= Enum.Material.SmoothPlastic then
+                    entry.material = d.Material
+                end
+                if next(entry) then
+                    texSaved[d] = entry
+                    if entry.textureId then pcall(function() d.TextureID = "" end) end
+                    if entry.material then pcall(function() d.Material = Enum.Material.SmoothPlastic end) end
+                end
+            elseif d:IsA("BasePart") and d.Material ~= Enum.Material.SmoothPlastic then
+                texSaved[d] = { material = d.Material }
+                pcall(function() d.Material = Enum.Material.SmoothPlastic end)
+            end
+        end
+    end
+end
+
+local function restoreTextures()
+    for obj, orig in texSaved do
+        if orig.sa then
+            if orig.parent and orig.parent.Parent then
+                pcall(function() orig.sa:Clone().Parent = orig.parent end)
+            end
+        elseif orig.transparency ~= nil then
+            pcall(function() obj.Transparency = orig.transparency end)
+        else
+            if orig.textureId then pcall(function() obj.TextureID = orig.textureId end) end
+            if orig.material then pcall(function() obj.Material = orig.material end) end
+        end
+    end
+    table.clear(texSaved)
+    table.clear(texProcessed)
+end
+
+-- No walk animation: RoSiege animates fighters with a custom AnimatorR6 that
+-- writes Motor6D.Transform from baked data each frame. Zeroing the transforms
+-- every render step freezes them into a stiff glide. Toggling off self-heals
+-- because the animator keeps rewriting.
+local walkAnimConn = RunService.RenderStepped:Connect(function()
+    if not State.NoWalkAnim then return end
+    local ok, BI = pcall(require, game.ReplicatedStorage.Combat.BodyIndex)
+    local folder = ok and BI.folder()
+    if not folder then return end
+    for _, model in folder:GetChildren() do
+        if model:IsA("Model") then
+            for _, m in model:GetDescendants() do
+                if m:IsA("Motor6D") then
+                    m.Transform = CFrame.new()
+                end
+            end
+        end
+    end
+end)
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Weapon detection: the game loads the equipped weapon's module (e.g. SPECTER_SMG12)
+-- into ReplicatedStorage.FirstPerson while it is held - read-only scan, throttled.
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local KNOWN_WEAPONS = { "M590A1", "AK12", "C9VIPER", "MP7", "R4C", "F2", "KRV12", "P57", "P12", "SHIELD", "SMG12", "M4" }
+local currentWeapon = nil
+local lastWeaponCheck = 0
+
+local function weaponKeyOf(name)
+    for _, w in KNOWN_WEAPONS do
+        if #name >= #w and string.sub(name, -#w) == w then return w end
+    end
+    return nil
+end
+
+local function detectWeapon()
+    -- primary: the viewmodel exposes the held weapon as a child model (e.g. "R4C")
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        for _, gui in pg:GetChildren() do
+            if gui:IsA("ScreenGui") and string.find(gui.Name, "FirstPersonView", 1, true) and gui.Enabled then
+                for _, m in gui:GetDescendants() do
+                    if m:IsA("Model") then
+                        for _, w in KNOWN_WEAPONS do
+                            if m.Name == w then return w end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    -- fallback: weapon modules injected at the FirstPerson root only while equipped
+    local fp = game.ReplicatedStorage:FindFirstChild("FirstPerson")
+    if fp then
+        for _, d in fp:GetChildren() do
+            if d:IsA("ModuleScript") then
+                local w = weaponKeyOf(d.Name)
+                if w then return w end
+            end
+        end
+    end
+    return nil
+end
+
+local function macroStrengthFor()
+    if State.MacroPerWeapon and currentWeapon then
+        return State.WeaponStrength[currentWeapon] or State.MacroStrength
+    end
+    return State.MacroStrength
+end
+
+-- Auto per-weapon recoil tuning: decompile the equipped weapon module for its
+-- recoil cfg (Later/First), read the server-truth fire Interval, and set the pull
+-- strength to Later / Interval (clamped 1-40). Runs once per weapon per session,
+-- never touches weapons the user tuned manually.
+local weaponRecoilCache = {}
+
+local function autoTuneWeapon(weapon)
+    if State.WeaponStrengthManual[weapon] then return end
+
+    local target = nil
+    local fp = game.ReplicatedStorage:FindFirstChild("FirstPerson")
+    if fp then
+        -- full weapon module may exist transiently at the root; the permanent
+        -- stubs live in Data/ (they carry no recoil cfg - the main gun script
+        -- keeps the global default cfg - so Later below is a fallback there)
+        local searchRoots = { fp, fp:FindFirstChild("Data") }
+        for _, root in searchRoots do
+            if root then
+                for _, d in root:GetChildren() do
+                    if d:IsA("ModuleScript")
+                        and not string.find(d.Name, "_Reload", 1, true)
+                        and not string.find(d.Name, "_Crosshair", 1, true)
+                        and not string.find(d.Name, "_FireHip", 1, true)
+                        and string.sub(d.Name, -#weapon) == weapon then
+                        target = d
+                        break
+                    end
+                end
+            end
+            if target then break end
+        end
+    end
+
+    local later
+    if target then
+        local ok, src = pcall(decompile, target)
+        if ok and type(src) == "string" then
+            later = tonumber(src:match("Later%s*=%s*([%d%.]+)"))
+        end
+    end
+    if not later then
+        later = 1.5 -- the game's default recoil cfg (gun script)
+    end
+
+    local rules = Rules.Weapons and Rules.Weapons[weapon]
+    local interval = (rules and rules.Interval) or 0.1
+    if interval <= 0 then interval = 0.1 end
+
+    local strength = math.clamp(later / interval, 1, 40)
+    State.WeaponStrength[weapon] = math.floor(strength + 0.5)
+end
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Skin changer: client-side recolor using the game's own WeaponSkins catalog.
+-- RoSiege skins are A/B color schemes (no textures) applied to gun parts.
+-- Purely local appearance edits - nothing replicates to the server or other players.
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local SkinsCatalog = (function()
+    local ok, S = pcall(require, game.ReplicatedStorage.Lobby:WaitForChild("WeaponSkins"))
+    if ok and type(S) == "table" then return S end
+    return {}
+end)()
+
+local skinSaved = {} -- [model] = { skinId, parts = { [part] = { col, sa } } }
+
+local function skinRestore(model)
+    local saved = skinSaved[model]
+    if not saved then return end
+    for part, orig in saved.parts do
+        if part and part.Parent then
+            pcall(function()
+                part.Color = orig.col
+                if orig.sa then orig.sa:Clone().Parent = part end
+            end)
+        end
+    end
+    skinSaved[model] = nil
+end
+
+local function skinRestoreAll()
+    for model in skinSaved do skinRestore(model) end
+end
+
+local function skinFind(weapon)
+    if not weapon or not State.SkinSel then return nil end
+    for _, s in SkinsCatalog do
+        if s.Id == State.SkinSel then
+            for _, w in s.Fits do
+                if w == weapon then return s end
+            end
+        end
+    end
+    return nil
+end
+
+local DARK_HINTS = { Mag = true, Grip = true, Trigger = true, Stock = true, Bolt = true }
+local GENERIC_PARTS = { Magazine = true, ChargingHandle = true }
+
+local function skinApplyToModel(model, skin, weaponPrefix)
+    local saved = skinSaved[model]
+    if saved and saved.skinId == skin.Id then return end
+    if saved then skinRestore(model) end
+    saved = { skinId = skin.Id, parts = {} }
+    skinSaved[model] = saved
+    local prefixLow = weaponPrefix and string.lower(weaponPrefix) or nil
+    for _, p in model:GetDescendants() do
+        if p:IsA("BasePart") then
+            local low = string.lower(p.Name)
+            if string.find(low, "arm", 1, true) or string.find(low, "hand", 1, true)
+                or string.find(low, "sleeve", 1, true) or string.find(low, "glove", 1, true) then
+                continue -- keep arms/hands vanilla
+            end
+            -- viewmodels hold every weapon's parts; only touch the held weapon's
+            if prefixLow and not string.find(low, prefixLow, 1, true) and not GENERIC_PARTS[p.Name] then
+                continue
+            end
+            local entry = { col = p.Color, sa = nil }
+            local sa = p:FindFirstChildOfClass("SurfaceAppearance")
+            if sa then
+                entry.sa = sa:Clone()
+                sa:Destroy() -- SurfaceAppearance overrides part color; clone kept for restore
+            end
+            saved.parts[p] = entry
+            local useB = DARK_HINTS[p.Name] == true
+            pcall(function() p.Color = useB and skin.B or skin.A end)
+        end
+    end
+end
+
+local function skinStep()
+    for m in skinSaved do
+        if not m.Parent then skinSaved[m] = nil end
+    end
+    if not State.SkinChanger or not State.SkinSel then
+        skinRestoreAll()
+        return
+    end
+    local weapon = if State.SkinWeaponSel == "Auto" then currentWeapon else State.SkinWeaponSel
+    local skin = skinFind(weapon)
+    if not skin then
+        skinRestoreAll()
+        return
+    end
+    -- 1) first-person viewmodel (arm parts skipped, only the held weapon's parts)
+    local vm = findViewmodel()
+    if vm then
+        skinApplyToModel(vm, skin, weapon)
+    end
+    -- 2) third-person weapon models on fog-drawn bodies
+    local ok, BI = pcall(require, game.ReplicatedStorage.Combat.BodyIndex)
+    local folder = ok and BI.folder()
+    if folder then
+        for _, body in folder:GetChildren() do
+            if body:IsA("Model") then
+                local gunModel = body:FindFirstChild(weapon)
+                if gunModel and gunModel:IsA("Model") then
+                    skinApplyToModel(gunModel, skin)
+                end
+            end
+        end
+    end
+end
+
+-- All periodic visual maintenance (lighting, textures, viewmodel chams, skins).
+-- Declared here so every function it calls is already in scope.
+local lastSkinStep = 0
+local lastTexPass = 0
+local lightingConn = RunService.Heartbeat:Connect(function()
+    -- each feature is isolated: one failing toggle must never kill the others
+    pcall(function()
+        if State.Fullbright or State.NoShadows or State.NoFog then
+            storeLighting()
+            lightingStep()
+        end
+    end)
+    pcall(function()
+        if State.NoTextures and os.clock() - lastTexPass > 1.5 then
+            lastTexPass = os.clock()
+            stripTextures()
+        end
+    end)
+    pcall(updateViewmodelChams)
+    pcall(function()
+        if os.clock() - lastSkinStep > 0.4 then
+            lastSkinStep = os.clock()
+            skinStep()
+        end
+    end)
+end)
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- UI: Combat tab
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local AimGroup = Tabs.Combat:AddLeftGroupbox("Aim assist")
+
+AimGroup:AddToggle("AimEnabled", {
+    Text = "Enabled",
+    Default = false,
+    Tooltip = "Input-based aim assist (mousemoverel). Stays consistent with the game's AimSample checks.",
+    Callback = function(v) State.AimEnabled = v end,
+})
+
+AimGroup:AddToggle("AimOnKeyOnly", {
+    Text = "Only while holding keybind",
+    Default = true,
+    Callback = function(v) State.AimOnKeyOnly = v end,
+})
+
+AimGroup:AddLabel("Aim keybind"):AddKeyPicker("AimKey", {
+    Default = "MB2",
+    SyncToggleState = false,
+    Mode = "Hold",
+    Text = "Aim assist",
+    NoUI = false,
+})
+
+AimGroup:AddSlider("AimFOV", {
+    Text = "FOV",
+    Default = 90, Min = 20, Max = 400, Rounding = 0, Suffix = "px",
+    Callback = function(v) State.AimFOV = v end,
+})
+
+AimGroup:AddSlider("AimSmoothing", {
+    Text = "Smoothing",
+    Default = 5, Min = 1, Max = 20, Rounding = 1,
+    Tooltip = "Higher = softer/slower pull",
+    Callback = function(v) State.AimSmoothing = v end,
+})
+
+AimGroup:AddSlider("ReactMin", {
+    Text = "Reaction time min",
+    Default = 120, Min = 0, Max = 600, Rounding = 0, Suffix = "ms",
+    Tooltip = "Random delay before the pull starts on each new target (rolls between min and max).",
+    Callback = function(v) State.ReactMin = v end,
+})
+
+AimGroup:AddSlider("ReactMax", {
+    Text = "Reaction time max",
+    Default = 280, Min = 0, Max = 600, Rounding = 0, Suffix = "ms",
+    Callback = function(v) State.ReactMax = v end,
+})
+
+AimGroup:AddDropdown("AimPart", {
+    Values = { "Head", "Torso", "Nearest" },
+    Default = 1,
+    Multi = false,
+    Text = "Target part",
+    Callback = function(v) State.AimPart = v end,
+})
+
+AimGroup:AddSlider("AimPrediction", {
+    Text = "Prediction",
+    Default = 0, Min = 0, Max = 0.25, Rounding = 3, Suffix = "s",
+    Tooltip = "Lead target by velocity (ping compensation for hitscan)",
+    Callback = function(v) State.AimPrediction = v end,
+})
+
+AimGroup:AddToggle("AimVisCheck", {
+    Text = "Visibility check",
+    Default = true,
+    Callback = function(v) State.AimVisCheck = v end,
+})
+
+AimGroup:AddToggle("ShowFOV", {
+    Text = "Show FOV circle",
+    Default = false,
+    Callback = function(v) State.ShowFOV = v end,
+})
+
+AimGroup:AddLabel("FOV color"):AddColorPicker("FOVColor", {
+    Default = State.FOVColor,
+    Callback = function(v) State.FOVColor = v end,
+})
+
+local InfoGroup = Tabs.Combat:AddRightGroupbox("Safety notes")
+
+InfoGroup:AddLabel("Aim assist injects real mouse input, so it stays consistent with the game's server-validated AimSample stream.", true)
+InfoGroup:AddDivider()
+InfoGroup:AddLabel("Avoid: silent aim, spread/rate edits, hooking ShotLine/Recoil - all actively monitored and reported by this game's anti-cheat.", true)
+
+local TrigGroup = Tabs.Combat:AddRightGroupbox("Triggerbot")
+
+TrigGroup:AddToggle("TrigEnabled", {
+    Text = "Enabled",
+    Default = false,
+    Tooltip = "Fires when the crosshair rests on a visible enemy. Real input clicks only.",
+    Callback = function(v)
+        State.TrigEnabled = v
+        if not v then triggerRelease() end
+    end,
+})
+
+TrigGroup:AddDropdown("TrigMode", {
+    Values = { "Hold", "Tap" },
+    Default = 1,
+    Multi = false,
+    Text = "Mode",
+    Tooltip = "Hold = hold LMB while on target (automatics). Tap = one click per acquisition.",
+    Callback = function(v) State.TrigMode = v end,
+})
+
+TrigGroup:AddDropdown("TrigPart", {
+    Values = { "Head", "Torso", "Nearest" },
+    Default = 1,
+    Multi = false,
+    Text = "Trigger on part",
+    Callback = function(v) State.TrigPart = v end,
+})
+
+TrigGroup:AddSlider("TrigFOV", {
+    Text = "Activation FOV",
+    Default = 12, Min = 2, Max = 80, Rounding = 0, Suffix = "px",
+    Tooltip = "How close to the crosshair the part must be.",
+    Callback = function(v) State.TrigFOV = v end,
+})
+
+TrigGroup:AddSlider("TrigDelayMin", {
+    Text = "Reaction min",
+    Default = 30, Min = 0, Max = 400, Rounding = 0, Suffix = "ms",
+    Tooltip = "Randomized delay before firing on each new target.",
+    Callback = function(v) State.TrigDelayMin = v end,
+})
+
+TrigGroup:AddSlider("TrigDelayMax", {
+    Text = "Reaction max",
+    Default = 120, Min = 0, Max = 400, Rounding = 0, Suffix = "ms",
+    Callback = function(v) State.TrigDelayMax = v end,
+})
+
+TrigGroup:AddSlider("TrigTapCool", {
+    Text = "Tap cooldown",
+    Default = 150, Min = 30, Max = 1000, Rounding = 0, Suffix = "ms",
+    Callback = function(v) State.TrigTapCool = v end,
+})
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- UI: Visuals tab
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local EspGroup = Tabs.Visuals:AddLeftGroupbox("ESP")
+
+EspGroup:AddToggle("ESPEnabled", {
+    Text = "Enabled",
+    Default = false,
+    Tooltip = "Renders fighters from the fog-drawn body folder (BodyIndex).",
+    Callback = function(v) State.ESPEnabled = v end,
+})
+
+EspGroup:AddToggle("ESPBoxes", { Text = "Boxes", Default = true, Callback = function(v) State.ESPBoxes = v end })
+EspGroup:AddToggle("ESPNames", { Text = "Names", Default = true, Callback = function(v) State.ESPNames = v end })
+EspGroup:AddToggle("ESPHealth", { Text = "Health bars", Default = true, Callback = function(v) State.ESPHealth = v end })
+EspGroup:AddToggle("ESPDistance", { Text = "Distance", Default = true, Callback = function(v) State.ESPDistance = v end })
+EspGroup:AddToggle("ESPWeapon", { Text = "Weapon", Default = true, Callback = function(v) State.ESPWeapon = v end })
+EspGroup:AddToggle("ESPTracers", { Text = "Tracers", Default = false, Callback = function(v) State.ESPTracers = v end })
+EspGroup:AddToggle("ESPSkeleton", {
+    Text = "Skeleton",
+    Default = false,
+    Tooltip = "R6 bone lines between projected joints.",
+    Callback = function(v) State.ESPSkeleton = v end,
+})
+EspGroup:AddSlider("SkeletonThick", {
+    Text = "Skeleton thickness",
+    Default = 1, Min = 1, Max = 4, Rounding = 0,
+    Callback = function(v) State.SkeletonThick = v end,
+})
+EspGroup:AddDropdown("BoxStyle", {
+    Values = { "Full", "Corner" },
+    Default = 1,
+    Multi = false,
+    Text = "Box style",
+    Callback = function(v) State.BoxStyle = v end,
+})
+EspGroup:AddToggle("ESPArrows", {
+    Text = "Off-screen arrows",
+    Default = false,
+    Tooltip = "Edge triangles pointing at fighters outside your view (ignores max distance).",
+    Callback = function(v) State.ESPArrows = v end,
+})
+EspGroup:AddToggle("ShowAllies", {
+    Text = "Show teammates",
+    Default = false,
+    Tooltip = "Teammates render in the Ally color; enemies use the per-element colors.",
+    Callback = function(v) State.ShowAllies = v end,
+})
+EspGroup:AddToggle("ESPLKL", {
+    Text = "Last known location",
+    Default = false,
+    Tooltip = "Marks where a fighter was last seen when the fog hides them.",
+    Callback = function(v) State.ESPLKL = v end,
+})
+EspGroup:AddSlider("LKLDur", {
+    Text = "LKL duration",
+    Default = 4, Min = 1, Max = 10, Rounding = 1, Suffix = "s",
+    Callback = function(v) State.LKLDur = v end,
+})
+EspGroup:AddToggle("ESPSound", {
+    Text = "Sound events",
+    Default = false,
+    Tooltip = "Markers where sounds play (gunshots, footsteps, flybys). Fog-muted sounds are ignored.",
+    Callback = function(v) State.ESPSound = v end,
+})
+EspGroup:AddSlider("SoundDur", {
+    Text = "Sound duration",
+    Default = 3, Min = 1, Max = 10, Rounding = 1, Suffix = "s",
+    Callback = function(v) State.SoundDur = v end,
+})
+EspGroup:AddToggle("SoundThroughFog", {
+    Text = "Include fog-muted sounds",
+    Default = true,
+    Tooltip = "Also markers sounds the game muted because the player is fog-hidden (labelled with '(fog)'). The sound instances are replicated locally, so this reads data your client already has.",
+    Callback = function(v) State.SoundThroughFog = v end,
+})
+
+EspGroup:AddSlider("ESPMaxDist", {
+    Text = "Max distance",
+    Default = 250, Min = 10, Max = 500, Rounding = 0, Suffix = "m",
+    Callback = function(v) State.ESPMaxDist = v end,
+})
+
+local ChamGroup = Tabs.Visuals:AddRightGroupbox("Chams")
+
+ChamGroup:AddToggle("ESPNeon", {
+    Text = "Neon chams (visible only)",
+    Default = false,
+    Tooltip = "Recolors body parts with neon material - occluded by walls naturally (vis-only). Client-side only, restored on toggle-off.",
+    Callback = function(v)
+        State.ESPNeon = v
+        if not v then
+            for model in neonSaved do restoreNeon(model) end
+        end
+    end,
+})
+
+ChamGroup:AddToggle("VMNeon", {
+    Text = "Viewmodel neon chams",
+    Default = false,
+    Tooltip = "Neon recolor on your first-person weapon and arms. Restored on toggle-off/unload.",
+    Callback = function(v)
+        State.VMNeon = v
+        if not v then
+            for m in vmSaved do restoreVm(m) end
+        end
+    end,
+})
+
+ChamGroup:AddDivider()
+
+ChamGroup:AddToggle("VMOffset", {
+    Text = "Viewmodel offset",
+    Default = false,
+    Tooltip = "Moves the first-person viewmodel root by the offsets below (in view space).",
+    Callback = function(v) State.VMOffset = v end,
+})
+ChamGroup:AddSlider("VMOffX", {
+    Text = "Offset right",
+    Default = 0, Min = -1, Max = 1, Rounding = 3,
+    Callback = function(v) State.VMOffX = v end,
+})
+ChamGroup:AddSlider("VMOffY", {
+    Text = "Offset up",
+    Default = 0, Min = -1, Max = 1, Rounding = 3,
+    Callback = function(v) State.VMOffY = v end,
+})
+ChamGroup:AddSlider("VMOffZ", {
+    Text = "Offset forward",
+    Default = 0, Min = -1, Max = 1, Rounding = 3,
+    Callback = function(v) State.VMOffZ = v end,
+})
+
+local ColorGroup = Tabs.Visuals:AddRightGroupbox("Colors")
+
+ColorGroup:AddLabel("Box"):AddColorPicker("BoxColor", {
+    Default = State.BoxColor,
+    Callback = function(v) State.BoxColor = v end,
+})
+ColorGroup:AddLabel("Name"):AddColorPicker("NameColor", {
+    Default = State.NameColor,
+    Callback = function(v) State.NameColor = v end,
+})
+ColorGroup:AddLabel("Distance"):AddColorPicker("DistColor", {
+    Default = State.DistColor,
+    Callback = function(v) State.DistColor = v end,
+})
+ColorGroup:AddLabel("Weapon"):AddColorPicker("WpnColor", {
+    Default = State.WpnColor,
+    Callback = function(v) State.WpnColor = v end,
+})
+ColorGroup:AddLabel("Tracer"):AddColorPicker("ESPTracerColor", {
+    Default = State.ESPTracerColor,
+    Callback = function(v) State.ESPTracerColor = v end,
+})
+ColorGroup:AddLabel("Skeleton"):AddColorPicker("SkeletonColor", {
+    Default = State.SkeletonColor,
+    Callback = function(v) State.SkeletonColor = v end,
+})
+ColorGroup:AddLabel("Neon chams"):AddColorPicker("NeonColor", {
+    Default = State.NeonColor,
+    Callback = function(v) State.NeonColor = v end,
+})
+ColorGroup:AddLabel("Viewmodel neon"):AddColorPicker("VMNeonColor", {
+    Default = State.VMNeonColor,
+    Callback = function(v) State.VMNeonColor = v end,
+})
+
+local SkinGroup = Tabs.Visuals:AddRightGroupbox("Skin changer")
+
+SkinGroup:AddToggle("SkinChanger", {
+    Text = "Enabled (client-side)",
+    Default = false,
+    Tooltip = "Recolors your weapon with the game's own skin colors. Purely local - nothing replicates to the server or other players.",
+    Callback = function(v)
+        State.SkinChanger = v
+        if not v then skinRestoreAll() end
+    end,
+})
+
+SkinGroup:AddDropdown("SkinWeaponSel", {
+    Values = { "Auto", table.unpack(KNOWN_WEAPONS) },
+    Default = 1,
+    Multi = false,
+    Text = "Weapon",
+    Tooltip = "Auto follows the weapon you are holding.",
+    Callback = function(v) State.SkinWeaponSel = v end,
+})
+
+do
+    local names = { "None" }
+    for _, s in SkinsCatalog do table.insert(names, s.Id) end
+    SkinGroup:AddDropdown("SkinSel", {
+        Values = names,
+        Default = 1,
+        Multi = false,
+        Text = "Skin",
+        Callback = function(v)
+            State.SkinSel = (v and v ~= "None") and v or nil
+            if not State.SkinSel then skinRestoreAll() end
+        end,
+    })
+end
+SkinGroup:AddLabel("Skins are the game's own color schemes (NightGlass, Frostbite, GoldStandard...) applied to your weapon locally.", true)
+ColorGroup:AddLabel("Off-screen arrows"):AddColorPicker("ArrowColor", {
+    Default = State.ArrowColor,
+    Callback = function(v) State.ArrowColor = v end,
+})
+ColorGroup:AddLabel("Last known pos"):AddColorPicker("LKLColor", {
+    Default = State.LKLColor,
+    Callback = function(v) State.LKLColor = v end,
+})
+ColorGroup:AddLabel("Sound events"):AddColorPicker("SoundColor", {
+    Default = State.SoundColor,
+    Callback = function(v) State.SoundColor = v end,
+})
+ColorGroup:AddLabel("Teammates (all elements)"):AddColorPicker("AllyColor", {
+    Default = State.AllyColor,
+    Callback = function(v) State.AllyColor = v end,
+})
+ColorGroup:AddDivider()
+ColorGroup:AddLabel("Health bars use a fixed green-to-red gradient.", true)
+
+local CamGroup = Tabs.Visuals:AddLeftGroupbox("Camera")
+
+CamGroup:AddToggle("FOVChanger", {
+    Text = "Custom FOV",
+    Default = false,
+    Tooltip = "Overrides the game's FOV every frame (ADS zoom is flattened while enabled).",
+    Callback = function(v)
+        State.FOVChanger = v
+        if not v then Camera.FieldOfView = 70 end
+    end,
+})
+CamGroup:AddSlider("FOVValue", {
+    Text = "FOV",
+    Default = 80, Min = 30, Max = 130, Rounding = 0, Suffix = "deg",
+    Callback = function(v) State.FOVValue = v end,
+})
+
+local LightGroup = Tabs.Visuals:AddLeftGroupbox("Lighting")
+
+LightGroup:AddToggle("Fullbright", {
+    Text = "Fullbright",
+    Default = false,
+    Tooltip = "Raises ambient light so dark corners are lit. Restored on toggle-off/unload.",
+    Callback = function(v)
+        State.Fullbright = v
+        if not v then restoreLighting() end
+    end,
+})
+
+LightGroup:AddToggle("NoShadows", {
+    Text = "No shadows",
+    Default = false,
+    Callback = function(v)
+        State.NoShadows = v
+        if not v then restoreLighting() end
+    end,
+})
+
+LightGroup:AddToggle("NoFog", {
+    Text = "No fog",
+    Default = false,
+    Tooltip = "Zeroes atmosphere/fog rendering. Note: the fog-of-war hiding players is server-side and unaffected.",
+    Callback = function(v)
+        State.NoFog = v
+        if not v then restoreLighting() end
+    end,
+})
+
+LightGroup:AddToggle("NoTextures", {
+    Text = "No textures (flat colors)",
+    Default = false,
+    Tooltip = "Strips SurfaceAppearances, mesh textures and decals, and flattens materials. Restored on toggle-off/unload.",
+    Callback = function(v)
+        State.NoTextures = v
+        if not v then restoreTextures() end
+    end,
+})
+
+LightGroup:AddToggle("NoWalkAnim", {
+    Text = "No walk animation (others)",
+    Default = false,
+    Tooltip = "Freezes other fighters' animations - they glide in a stiff rest pose. Purely visual; self-heals on toggle-off.",
+    Callback = function(v) State.NoWalkAnim = v end,
+})
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- UI: Gun Mods tab
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local GunGroup = Tabs["Gun Mods"]:AddLeftGroupbox("Recoil")
+
+GunGroup:AddToggle("DampEnabled", {
+    Text = "Recoil dampener (visual, experimental)",
+    Default = false,
+    Tooltip = "Cancels part of the camera's upward drift while firing. Cosmetic only - never touches the game's guarded Recoil code.",
+    Callback = function(v)
+        State.DampEnabled = v
+        startDampener()
+    end,
+})
+
+GunGroup:AddSlider("DampStrength", {
+    Text = "Dampening",
+    Default = 60, Min = 0, Max = 100, Rounding = 0, Suffix = "%",
+    Callback = function(v) State.DampStrength = v end,
+})
+
+GunGroup:AddLabel("Safe: this only counter-rotates the camera. The game's recoil/spread code is tamper-guarded and was NOT modified.", true)
+
+local MacroGroup = Tabs["Gun Mods"]:AddRightGroupbox("Recoil macro")
+
+MacroGroup:AddToggle("MacroEnabled", {
+    Text = "Pull down while holding LMB",
+    Default = false,
+    Tooltip = "Classic recoil macro: constant downward camera pull for as long as left click is held.",
+    Callback = function(v) State.MacroEnabled = v end,
+})
+
+MacroGroup:AddSlider("MacroStrength", {
+    Text = "Pull strength",
+    Default = 12, Min = 1, Max = 40, Rounding = 1, Suffix = "deg/s",
+    Callback = function(v) State.MacroStrength = v end,
+})
+
+MacroGroup:AddSlider("MacroRamp", {
+    Text = "Ramp-up",
+    Default = 0.4, Min = 0, Max = 1.5, Rounding = 2, Suffix = "s",
+    Tooltip = "Pull starts gentle and climbs to full strength over this time.",
+    Callback = function(v) State.MacroRamp = v end,
+})
+
+MacroGroup:AddSlider("MacroSmooth", {
+    Text = "Smoothing",
+    Default = 8, Min = 1, Max = 20, Rounding = 1,
+    Tooltip = "How quickly the pull approaches its target speed. Higher = snappier.",
+    Callback = function(v) State.MacroSmooth = v end,
+})
+
+MacroGroup:AddToggle("MacroPerWeapon", {
+    Text = "Per-weapon strength",
+    Default = false,
+    Tooltip = "Uses the per-weapon strength for the weapon you are holding (falls back to global).",
+    Callback = function(v) State.MacroPerWeapon = v end,
+})
+
+MacroGroup:AddDropdown("MacroWeaponSel", {
+    Values = KNOWN_WEAPONS,
+    Default = 5,
+    Multi = false,
+    Text = "Weapon",
+    Callback = function(v)
+        State.MacroWeaponSel = v
+        if Options.MacroWpnStrength then
+            Options.MacroWpnStrength:SetValue(State.WeaponStrength[v] or State.MacroStrength)
+        end
+    end,
+})
+
+MacroGroup:AddSlider("MacroWpnStrength", {
+    Text = "Weapon strength",
+    Default = 12, Min = 1, Max = 40, Rounding = 1, Suffix = "deg/s",
+    Tooltip = "Saved for the weapon selected above.",
+    Callback = function(v)
+        local w = State.MacroWeaponSel
+        if w then
+            State.WeaponStrength[w] = v
+            State.WeaponStrengthManual[w] = true
+        end
+    end,
+})
+
+MacroGroup:AddLabel("Alternative to the dampener above - use one or the other, not both at once.", true)
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- UI Settings tab
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local MenuGroup = Tabs["UI Settings"]:AddLeftGroupbox("Menu")
+
+MenuGroup:AddButton({ Text = "Unload", Func = function() Library:Unload() end })
+MenuGroup:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
+Library.ToggleKeybind = Options.MenuKeybind
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+ThemeManager:SetFolder("RoSiegeAux")
+SaveManager:SetFolder("RoSiegeAux/RoSiege")
+SaveManager:BuildConfigSection(Tabs["UI Settings"])
+ThemeManager:ApplyToTab(Tabs["UI Settings"])
+SaveManager:LoadAutoloadConfig()
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Watermark + main loops
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+Library:SetWatermarkVisibility(true)
+
+local FrameTimer = tick()
+local FrameCounter = 0
+local FPS = 60
+
+local WatermarkConnection = RunService.RenderStepped:Connect(function()
+    FrameCounter += 1
+    if (tick() - FrameTimer) >= 1 then
+        FPS = FrameCounter
+        FrameTimer = tick()
+        FrameCounter = 0
+    end
+    local ping = LocalPlayer:GetAttribute("Ping") or 0
+    local bodyCount = 0
+    local folder = BodyIndex.folder()
+    if folder then bodyCount = #folder:GetChildren() end
+    Library:SetWatermark(("RoSiege aux | %d fps | %d ms | wpn %s | bodies %d | target %s"):format(
+        math.floor(FPS), math.floor(ping), currentWeapon or "-", bodyCount, currentTargetName))
+end)
+
+RunService:BindToRenderStep("RSAuxAim", Enum.RenderPriority.Input.Value + 1, aimStep)
+RunService:BindToRenderStep("RSAuxESP", Enum.RenderPriority.Last.Value - 1, espStep)
+
+-- FOV changer: write at multiple pipeline stages so it always lands AFTER the
+-- game's own FOV writes (ADS zoom), whichever stage the game uses.
+local function applyFov()
+    if State.FOVChanger then
+        Camera.FieldOfView = State.FOVValue
+    end
+end
+local fovRenderConn = RunService.RenderStepped:Connect(applyFov)
+RunService:BindToRenderStep("RSAuxFOV", Enum.RenderPriority.Last.Value + 1, applyFov)
+RunService:BindToRenderStep("RSAuxTrig", Enum.RenderPriority.Input.Value + 2, triggerStep)
+
+-- Viewmodel offset: applied at multiple render-phase stages so it always lands
+-- AFTER the game's own viewmodel update (a Heartbeat write is overwritten before
+-- the next render, which is why this previously never showed).
+local function applyVmOffsetNow()
+    pcall(applyViewmodelOffset, currentWeapon)
+end
+local vmOffsetConn = RunService.RenderStepped:Connect(applyVmOffsetNow)
+RunService:BindToRenderStep("RSAuxVMOff", Enum.RenderPriority.Last.Value + 2, applyVmOffsetNow)
+
+local macroHeldSince = nil
+local macroRate = 0
+
+RunService:BindToRenderStep("RSAuxMacro", Enum.RenderPriority.Camera.Value + 160, function(dt)
+    -- throttled current-weapon detection (watermark + per-weapon strength)
+    local nowW = os.clock()
+    if nowW - lastWeaponCheck > 0.25 then
+        lastWeaponCheck = nowW
+        currentWeapon = detectWeapon()
+        if currentWeapon and not weaponRecoilCache[currentWeapon] then
+            weaponRecoilCache[currentWeapon] = true
+            task.spawn(autoTuneWeapon, currentWeapon)
+        end
+    end
+
+    local holding = State.MacroEnabled
+        and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+        and UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+    if not holding then
+        macroHeldSince = nil
+        macroRate = 0
+        return
+    end
+    local now = os.clock()
+    if not macroHeldSince then
+        macroHeldSince = now
+        macroRate = 0
+    end
+    -- ramp-up: pull starts gentle and climbs to full strength (mimics recoil climb)
+    local ramp = State.MacroRamp
+    local factor = if ramp <= 0 then 1 else math.clamp((now - macroHeldSince) / ramp, 0, 1)
+    local target = macroStrengthFor() * factor
+    -- smoothing: approach the target rate gradually instead of stepping
+    local alpha = math.clamp(dt * math.max(State.MacroSmooth, 1), 0, 1)
+    macroRate += (target - macroRate) * alpha
+    if macroRate > 0.001 then
+        Camera.CFrame *= CFrame.Angles(-math.rad(macroRate * dt), 0, 0)
+    end
+end)
+
+Library:OnUnload(function()
+    WatermarkConnection:Disconnect()
+    pcall(function() RunService:UnbindFromRenderStep("RSAuxAim") end)
+    pcall(function() RunService:UnbindFromRenderStep("RSAuxESP") end)
+    pcall(function() RunService:UnbindFromRenderStep("RSAuxFOV") end)
+    pcall(function() RunService:UnbindFromRenderStep("RSAuxMacro") end)
+    pcall(function() RunService:UnbindFromRenderStep("RSAuxTrig") end)
+    fovRenderConn:Disconnect()
+    lightingConn:Disconnect()
+    soundSweepConn:Disconnect()
+    walkAnimConn:Disconnect()
+    Camera.FieldOfView = 70
+    stopDampener()
+    triggerRelease()
+    restoreLighting()
+    restoreTextures()
+    skinRestoreAll()
+    fovCircle:Remove()
+    for model in espPool do releasePool(model) end
+    for model in neonSaved do restoreNeon(model) end
+    for m in vmSaved do restoreVm(m) end
+    for _, pool in lklPool do
+        for _, key in { "box", "name", "dist", "hpBg", "hpFill", "tracer" } do
+            pcall(function() pool[key]:Remove() end)
+        end
+        for _, group in { "corner", "skeleton" } do
+            for _, d in pool[group] or {} do pcall(function() d:Remove() end) end
+        end
+    end
+    for _, pool in soundPool do pool.circ:Remove() pool.txt:Remove() end
+    -- viewmodel offset: restore root CFrame, disconnect, unbind
+    pcall(function()
+        local keep = State.VMOffset
+        State.VMOffset = false
+        applyViewmodelOffset(currentWeapon)
+        State.VMOffset = keep
+    end)
+    pcall(function() vmOffsetConn:Disconnect() end)
+    pcall(function() RunService:UnbindFromRenderStep("RSAuxVMOff") end)
+    -- LKL last-known arrows
+    for _, arrow in lklArrowPool do pcall(function() arrow:Remove() end) end
+    table.clear(lklArrowPool)
+    for _, conns in soundWatchConns do
+        for _, c in conns do pcall(function() c:Disconnect() end) end
+    end
+    pcall(function() soundAddedConn:Disconnect() end)
+    print("[RoSiege aux] unloaded")
+end)
+
+print("[RoSiege aux] loaded - external-only features, zero game-code hooks")
