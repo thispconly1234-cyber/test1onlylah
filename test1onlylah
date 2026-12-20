@@ -15,18 +15,33 @@
       renamed (attribute "HN"), so we use Combat.Rules.Head().
 ]]
 
+-- // Wait for the game to finish loading before touching any service
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
 -- // Services
-local Players          = game:GetService("Players")
-local RunService       = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local HttpService      = game:GetService("HttpService")
-local Workspace        = game:GetService("Workspace")
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local HttpService       = game:GetService("HttpService")
+local Workspace         = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
-local Camera      = Workspace.CurrentCamera
+while not LocalPlayer do
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    LocalPlayer = Players.LocalPlayer
+end
+
+local Camera = Workspace.CurrentCamera
+while not Camera do
+    Workspace:GetPropertyChangedSignal("CurrentCamera"):Wait()
+    Camera = Workspace.CurrentCamera
+end
 
 -- // Game modules (READ-ONLY: require() is safe, modifying is not)
-local CombatFolder = game.ReplicatedStorage:WaitForChild("Combat")
+local CombatFolder = ReplicatedStorage:WaitForChild("Combat")
 local BodyIndex    = require(CombatFolder:WaitForChild("BodyIndex"))
 local Rules        = require(CombatFolder:WaitForChild("Rules"))
 
@@ -1466,7 +1481,7 @@ end
 -- because the animator keeps rewriting.
 local walkAnimConn = RunService.RenderStepped:Connect(function()
     if not State.NoWalkAnim then return end
-    local ok, BI = pcall(require, game.ReplicatedStorage.Combat.BodyIndex)
+    local ok, BI = pcall(require, CombatFolder.BodyIndex)
     local folder = ok and BI.folder()
     if not folder then return end
     for _, model in folder:GetChildren() do
@@ -1512,7 +1527,7 @@ local function detectWeapon()
         end
     end
     -- fallback: weapon modules injected at the FirstPerson root only while equipped
-    local fp = game.ReplicatedStorage:FindFirstChild("FirstPerson")
+    local fp = ReplicatedStorage:FindFirstChild("FirstPerson")
     if fp then
         for _, d in fp:GetChildren() do
             if d:IsA("ModuleScript") then
@@ -1541,7 +1556,7 @@ local function autoTuneWeapon(weapon)
     if State.WeaponStrengthManual[weapon] then return end
 
     local target = nil
-    local fp = game.ReplicatedStorage:FindFirstChild("FirstPerson")
+    local fp = ReplicatedStorage:FindFirstChild("FirstPerson")
     if fp then
         -- full weapon module may exist transiently at the root; the permanent
         -- stubs live in Data/ (they carry no recoil cfg - the main gun script
@@ -1588,8 +1603,12 @@ end
 -- RoSiege skins are A/B color schemes (no textures) applied to gun parts.
 -- Purely local appearance edits - nothing replicates to the server or other players.
 -- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- Lobby / WeaponSkins may replicate late, so wait with a timeout and fall back to an empty catalog
 local SkinsCatalog = (function()
-    local ok, S = pcall(require, game.ReplicatedStorage.Lobby:WaitForChild("WeaponSkins"))
+    local lobby = ReplicatedStorage:WaitForChild("Lobby", 15)
+    local mod = lobby and lobby:WaitForChild("WeaponSkins", 15)
+    if not mod then return {} end
+    local ok, S = pcall(require, mod)
     if ok and type(S) == "table" then return S end
     return {}
 end)()
@@ -1680,7 +1699,7 @@ local function skinStep()
         skinApplyToModel(vm, skin, weapon)
     end
     -- 2) third-person weapon models on fog-drawn bodies
-    local ok, BI = pcall(require, game.ReplicatedStorage.Combat.BodyIndex)
+    local ok, BI = pcall(require, CombatFolder.BodyIndex)
     local folder = ok and BI.folder()
     if folder then
         for _, body in folder:GetChildren() do
