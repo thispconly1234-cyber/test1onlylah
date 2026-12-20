@@ -44,19 +44,16 @@ local Window = Library:CreateWindow({
     Title = "RoSiege aux",
     Center = true,
     AutoShow = true,
-    TabPadding = 6,
-    MenuFadeTime = 0.15,
-    Size = UDim2.fromOffset(620, 640),
+    TabPadding = 8,
+    MenuFadeTime = 0.2,
 })
 
 local Tabs = {
     Combat          = Window:AddTab("Combat"),
     Visuals         = Window:AddTab("Visuals"),
-    World           = Window:AddTab("World"),
     ["Gun Mods"]    = Window:AddTab("Gun Mods"),
-    ["UI Settings"] = Window:AddTab("Settings"),
+    ["UI Settings"] = Window:AddTab("UI Settings"),
 }
-
 
 -- ///////////////////////////////////////////////////////////////////////////////////////////////////
 -- Helpers
@@ -1725,199 +1722,343 @@ local lightingConn = RunService.Heartbeat:Connect(function()
 end)
 
 -- ///////////////////////////////////////////////////////////////////////////////////////////////////
--- UI
+-- UI: Combat tab
 -- ///////////////////////////////////////////////////////////////////////////////////////////////////
--- helpers: every control writes straight into State[key]
-local function add_toggle(box, idx, text, key, default, tip, extra)
-    return box:AddToggle(idx, {
-        Text = text,
-        Default = default,
-        Tooltip = tip,
-        Callback = function(v)
-            State[key] = v
-            if extra then extra(v) end
-        end,
-    })
-end
-
-local function add_slider(box, idx, text, key, default, min, max, rounding, suffix, tip)
-    return box:AddSlider(idx, {
-        Text = text,
-        Default = default, Min = min, Max = max, Rounding = rounding, Suffix = suffix,
-        Tooltip = tip,
-        Callback = function(v) State[key] = v end,
-    })
-end
-
-local function add_dropdown(box, idx, text, key, values, default, tip, extra)
-    return box:AddDropdown(idx, {
-        Text = text,
-        Values = values,
-        Default = default,
-        Multi = false,
-        Tooltip = tip,
-        Callback = function(v)
-            State[key] = v
-            if extra then extra(v) end
-        end,
-    })
-end
-
--- ===== Combat ===================================================================================
 local AimGroup = Tabs.Combat:AddLeftGroupbox("Aim assist")
 
-add_toggle(AimGroup, "AimEnabled", "Enabled", "AimEnabled", false,
-    "Input-based aim assist (mousemoverel). Stays consistent with the game's AimSample checks.")
-    :AddKeyPicker("AimKey", {
-        Default = "MB2",
-        SyncToggleState = false,
-        Mode = "Hold",
-        Text = "Aim assist",
-        NoUI = false,
-    })
+AimGroup:AddToggle("AimEnabled", {
+    Text = "Enabled",
+    Default = false,
+    Tooltip = "Input-based aim assist (mousemoverel). Stays consistent with the game's AimSample checks.",
+    Callback = function(v) State.AimEnabled = v end,
+})
 
-local AimDep = AimGroup:AddDependencyBox()
-add_toggle(AimDep, "AimOnKeyOnly", "Only while holding keybind", "AimOnKeyOnly", true)
-add_dropdown(AimDep, "AimPart", "Target part", "AimPart", { "Head", "Torso", "Nearest" }, 1)
-add_toggle(AimDep, "AimVisCheck", "Visibility check", "AimVisCheck", true)
-add_toggle(AimDep, "ShowFOV", "Show FOV circle", "ShowFOV", false)
-    :AddColorPicker("FOVColor", {
-        Default = State.FOVColor,
-        Title = "FOV circle",
-        Callback = function(v) State.FOVColor = v end,
-    })
-AimDep:AddDivider()
-add_slider(AimDep, "AimFOV", "FOV", "AimFOV", 90, 20, 400, 0, "px")
-add_slider(AimDep, "AimSmoothing", "Smoothing", "AimSmoothing", 5, 1, 20, 1, nil,
-    "Higher = softer/slower pull")
-add_slider(AimDep, "AimPrediction", "Prediction", "AimPrediction", 0, 0, 0.25, 3, "s",
-    "Lead target by velocity (ping compensation for hitscan)")
-AimDep:AddDivider()
-add_slider(AimDep, "ReactMin", "Reaction min", "ReactMin", 120, 0, 600, 0, "ms",
-    "Random delay before the pull starts on each new target (rolls between min and max).")
-add_slider(AimDep, "ReactMax", "Reaction max", "ReactMax", 280, 0, 600, 0, "ms")
-AimDep:SetupDependencies({ { Toggles.AimEnabled, true } })
+AimGroup:AddToggle("AimOnKeyOnly", {
+    Text = "Only while holding keybind",
+    Default = true,
+    Callback = function(v) State.AimOnKeyOnly = v end,
+})
 
-local CombatRight = Tabs.Combat:AddRightTabbox()
-local TrigGroup = CombatRight:AddTab("Triggerbot")
-local InfoGroup = CombatRight:AddTab("Info")
+AimGroup:AddLabel("Aim keybind"):AddKeyPicker("AimKey", {
+    Default = "MB2",
+    SyncToggleState = false,
+    Mode = "Hold",
+    Text = "Aim assist",
+    NoUI = false,
+})
 
-add_toggle(TrigGroup, "TrigEnabled", "Enabled", "TrigEnabled", false,
-    "Fires when the crosshair rests on a visible enemy. Real input clicks only.",
-    function(v) if not v then triggerRelease() end end)
+AimGroup:AddSlider("AimFOV", {
+    Text = "FOV",
+    Default = 90, Min = 20, Max = 400, Rounding = 0, Suffix = "px",
+    Callback = function(v) State.AimFOV = v end,
+})
 
-local TrigDep = TrigGroup:AddDependencyBox()
-add_dropdown(TrigDep, "TrigMode", "Mode", "TrigMode", { "Hold", "Tap" }, 1,
-    "Hold = hold LMB while on target (automatics). Tap = one click per acquisition.")
-add_dropdown(TrigDep, "TrigPart", "Trigger on part", "TrigPart", { "Head", "Torso", "Nearest" }, 1)
-add_slider(TrigDep, "TrigFOV", "Activation FOV", "TrigFOV", 12, 2, 80, 0, "px",
-    "How close to the crosshair the part must be.")
-add_slider(TrigDep, "TrigDelayMin", "Reaction min", "TrigDelayMin", 30, 0, 400, 0, "ms",
-    "Randomized delay before firing on each new target.")
-add_slider(TrigDep, "TrigDelayMax", "Reaction max", "TrigDelayMax", 120, 0, 400, 0, "ms")
-TrigDep:SetupDependencies({ { Toggles.TrigEnabled, true } })
+AimGroup:AddSlider("AimSmoothing", {
+    Text = "Smoothing",
+    Default = 5, Min = 1, Max = 20, Rounding = 1,
+    Tooltip = "Higher = softer/slower pull",
+    Callback = function(v) State.AimSmoothing = v end,
+})
 
-local TapDep = TrigGroup:AddDependencyBox()
-add_slider(TapDep, "TrigTapCool", "Tap cooldown", "TrigTapCool", 150, 30, 1000, 0, "ms")
-TapDep:SetupDependencies({ { Toggles.TrigEnabled, true }, { Options.TrigMode, "Tap" } })
+AimGroup:AddSlider("ReactMin", {
+    Text = "Reaction time min",
+    Default = 120, Min = 0, Max = 600, Rounding = 0, Suffix = "ms",
+    Tooltip = "Random delay before the pull starts on each new target (rolls between min and max).",
+    Callback = function(v) State.ReactMin = v end,
+})
+
+AimGroup:AddSlider("ReactMax", {
+    Text = "Reaction time max",
+    Default = 280, Min = 0, Max = 600, Rounding = 0, Suffix = "ms",
+    Callback = function(v) State.ReactMax = v end,
+})
+
+AimGroup:AddDropdown("AimPart", {
+    Values = { "Head", "Torso", "Nearest" },
+    Default = 1,
+    Multi = false,
+    Text = "Target part",
+    Callback = function(v) State.AimPart = v end,
+})
+
+AimGroup:AddSlider("AimPrediction", {
+    Text = "Prediction",
+    Default = 0, Min = 0, Max = 0.25, Rounding = 3, Suffix = "s",
+    Tooltip = "Lead target by velocity (ping compensation for hitscan)",
+    Callback = function(v) State.AimPrediction = v end,
+})
+
+AimGroup:AddToggle("AimVisCheck", {
+    Text = "Visibility check",
+    Default = true,
+    Callback = function(v) State.AimVisCheck = v end,
+})
+
+AimGroup:AddToggle("ShowFOV", {
+    Text = "Show FOV circle",
+    Default = false,
+    Callback = function(v) State.ShowFOV = v end,
+})
+
+AimGroup:AddLabel("FOV color"):AddColorPicker("FOVColor", {
+    Default = State.FOVColor,
+    Callback = function(v) State.FOVColor = v end,
+})
+
+local InfoGroup = Tabs.Combat:AddRightGroupbox("Safety notes")
 
 InfoGroup:AddLabel("Aim assist injects real mouse input, so it stays consistent with the game's server-validated AimSample stream.", true)
 InfoGroup:AddDivider()
-InfoGroup:AddLabel("Silent aim, spread/rate edits and hooks on ShotLine/Recoil are monitored by this game's anti-cheat. This script avoids all of them.", true)
+InfoGroup:AddLabel("Avoid: silent aim, spread/rate edits, hooking ShotLine/Recoil - all actively monitored and reported by this game's anti-cheat.", true)
 
--- ===== Visuals ==================================================================================
-local EspTabs = Tabs.Visuals:AddLeftTabbox()
-local EspMain = EspTabs:AddTab("ESP")
-local EspExtra = EspTabs:AddTab("Tracking")
+local TrigGroup = Tabs.Combat:AddRightGroupbox("Triggerbot")
 
-add_toggle(EspMain, "ESPEnabled", "Enabled", "ESPEnabled", false,
-    "Renders fighters from the fog-drawn body folder (BodyIndex).")
+TrigGroup:AddToggle("TrigEnabled", {
+    Text = "Enabled",
+    Default = false,
+    Tooltip = "Fires when the crosshair rests on a visible enemy. Real input clicks only.",
+    Callback = function(v)
+        State.TrigEnabled = v
+        if not v then triggerRelease() end
+    end,
+})
 
-add_toggle(EspMain, "ShowAllies", "Show teammates", "ShowAllies", false,
-    "Teammates render in the Ally color; also applies to neon chams, which work with ESP off.")
-    :AddColorPicker("AllyColor", { Default = State.AllyColor, Title = "Teammates", Callback = function(v) State.AllyColor = v end })
+TrigGroup:AddDropdown("TrigMode", {
+    Values = { "Hold", "Tap" },
+    Default = 1,
+    Multi = false,
+    Text = "Mode",
+    Tooltip = "Hold = hold LMB while on target (automatics). Tap = one click per acquisition.",
+    Callback = function(v) State.TrigMode = v end,
+})
 
-local EspDep = EspMain:AddDependencyBox()
-add_toggle(EspDep, "ESPBoxes", "Boxes", "ESPBoxes", true)
-    :AddColorPicker("BoxColor", { Default = State.BoxColor, Title = "Box", Callback = function(v) State.BoxColor = v end })
-add_dropdown(EspDep, "BoxStyle", "Box style", "BoxStyle", { "Full", "Corner" }, 1)
-add_toggle(EspDep, "ESPNames", "Names", "ESPNames", true)
-    :AddColorPicker("NameColor", { Default = State.NameColor, Title = "Name", Callback = function(v) State.NameColor = v end })
-add_toggle(EspDep, "ESPHealth", "Health bars", "ESPHealth", true, "Fixed green-to-red gradient.")
-add_toggle(EspDep, "ESPDistance", "Distance", "ESPDistance", true)
-    :AddColorPicker("DistColor", { Default = State.DistColor, Title = "Distance", Callback = function(v) State.DistColor = v end })
-add_toggle(EspDep, "ESPWeapon", "Weapon", "ESPWeapon", true)
-    :AddColorPicker("WpnColor", { Default = State.WpnColor, Title = "Weapon", Callback = function(v) State.WpnColor = v end })
-add_toggle(EspDep, "ESPTracers", "Tracers", "ESPTracers", false)
-    :AddColorPicker("ESPTracerColor", { Default = State.ESPTracerColor, Title = "Tracer", Callback = function(v) State.ESPTracerColor = v end })
-add_toggle(EspDep, "ESPSkeleton", "Skeleton", "ESPSkeleton", false, "R6 bone lines between projected joints.")
-    :AddColorPicker("SkeletonColor", { Default = State.SkeletonColor, Title = "Skeleton", Callback = function(v) State.SkeletonColor = v end })
-add_slider(EspDep, "SkeletonThick", "Skeleton thickness", "SkeletonThick", 1, 1, 4, 0)
-EspDep:AddDivider()
-add_slider(EspDep, "ESPMaxDist", "Max distance", "ESPMaxDist", 250, 10, 500, 0, "m")
-EspDep:SetupDependencies({ { Toggles.ESPEnabled, true } })
+TrigGroup:AddDropdown("TrigPart", {
+    Values = { "Head", "Torso", "Nearest" },
+    Default = 1,
+    Multi = false,
+    Text = "Trigger on part",
+    Callback = function(v) State.TrigPart = v end,
+})
 
-local TrackDep = EspExtra:AddDependencyBox()
-add_toggle(TrackDep, "ESPArrows", "Off-screen arrows", "ESPArrows", false,
-    "Edge triangles pointing at fighters outside your view (ignores max distance).")
-    :AddColorPicker("ArrowColor", { Default = State.ArrowColor, Title = "Arrows", Callback = function(v) State.ArrowColor = v end })
-TrackDep:AddDivider()
-add_toggle(TrackDep, "ESPLKL", "Last known location", "ESPLKL", false,
-    "Marks where a fighter was last seen when the fog hides them.")
-    :AddColorPicker("LKLColor", { Default = State.LKLColor, Title = "Last known pos", Callback = function(v) State.LKLColor = v end })
-add_slider(TrackDep, "LKLDur", "LKL duration", "LKLDur", 4, 1, 10, 1, "s")
-TrackDep:AddDivider()
-add_toggle(TrackDep, "ESPSound", "Sound events", "ESPSound", false,
-    "Markers where sounds play (gunshots, footsteps, flybys).")
-    :AddColorPicker("SoundColor", { Default = State.SoundColor, Title = "Sound events", Callback = function(v) State.SoundColor = v end })
-add_slider(TrackDep, "SoundDur", "Sound duration", "SoundDur", 3, 1, 10, 1, "s")
-add_toggle(TrackDep, "SoundThroughFog", "Include fog-muted sounds", "SoundThroughFog", true,
-    "Also marks sounds the game muted because the player is fog-hidden (labelled '(fog)'). Reads data your client already has.")
-TrackDep:SetupDependencies({ { Toggles.ESPEnabled, true } })
-EspExtra:AddLabel("Enable ESP on the first tab to unlock these.", true)
+TrigGroup:AddSlider("TrigFOV", {
+    Text = "Activation FOV",
+    Default = 12, Min = 2, Max = 80, Rounding = 0, Suffix = "px",
+    Tooltip = "How close to the crosshair the part must be.",
+    Callback = function(v) State.TrigFOV = v end,
+})
 
-local VisRight = Tabs.Visuals:AddRightTabbox()
-local ChamGroup = VisRight:AddTab("Chams")
-local SkinGroup = VisRight:AddTab("Skins")
+TrigGroup:AddSlider("TrigDelayMin", {
+    Text = "Reaction min",
+    Default = 30, Min = 0, Max = 400, Rounding = 0, Suffix = "ms",
+    Tooltip = "Randomized delay before firing on each new target.",
+    Callback = function(v) State.TrigDelayMin = v end,
+})
 
-add_toggle(ChamGroup, "ESPNeon", "Neon chams (visible only)", "ESPNeon", false,
-    "Recolors body parts with neon material - occluded by walls naturally. Client-side only, restored on toggle-off.",
-    function(v)
+TrigGroup:AddSlider("TrigDelayMax", {
+    Text = "Reaction max",
+    Default = 120, Min = 0, Max = 400, Rounding = 0, Suffix = "ms",
+    Callback = function(v) State.TrigDelayMax = v end,
+})
+
+TrigGroup:AddSlider("TrigTapCool", {
+    Text = "Tap cooldown",
+    Default = 150, Min = 30, Max = 1000, Rounding = 0, Suffix = "ms",
+    Callback = function(v) State.TrigTapCool = v end,
+})
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- UI: Visuals tab
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local EspGroup = Tabs.Visuals:AddLeftGroupbox("ESP")
+
+EspGroup:AddToggle("ESPEnabled", {
+    Text = "Enabled",
+    Default = false,
+    Tooltip = "Renders fighters from the fog-drawn body folder (BodyIndex).",
+    Callback = function(v) State.ESPEnabled = v end,
+})
+
+EspGroup:AddToggle("ESPBoxes", { Text = "Boxes", Default = true, Callback = function(v) State.ESPBoxes = v end })
+EspGroup:AddToggle("ESPNames", { Text = "Names", Default = true, Callback = function(v) State.ESPNames = v end })
+EspGroup:AddToggle("ESPHealth", { Text = "Health bars", Default = true, Callback = function(v) State.ESPHealth = v end })
+EspGroup:AddToggle("ESPDistance", { Text = "Distance", Default = true, Callback = function(v) State.ESPDistance = v end })
+EspGroup:AddToggle("ESPWeapon", { Text = "Weapon", Default = true, Callback = function(v) State.ESPWeapon = v end })
+EspGroup:AddToggle("ESPTracers", { Text = "Tracers", Default = false, Callback = function(v) State.ESPTracers = v end })
+EspGroup:AddToggle("ESPSkeleton", {
+    Text = "Skeleton",
+    Default = false,
+    Tooltip = "R6 bone lines between projected joints.",
+    Callback = function(v) State.ESPSkeleton = v end,
+})
+EspGroup:AddSlider("SkeletonThick", {
+    Text = "Skeleton thickness",
+    Default = 1, Min = 1, Max = 4, Rounding = 0,
+    Callback = function(v) State.SkeletonThick = v end,
+})
+EspGroup:AddDropdown("BoxStyle", {
+    Values = { "Full", "Corner" },
+    Default = 1,
+    Multi = false,
+    Text = "Box style",
+    Callback = function(v) State.BoxStyle = v end,
+})
+EspGroup:AddToggle("ESPArrows", {
+    Text = "Off-screen arrows",
+    Default = false,
+    Tooltip = "Edge triangles pointing at fighters outside your view (ignores max distance).",
+    Callback = function(v) State.ESPArrows = v end,
+})
+EspGroup:AddToggle("ShowAllies", {
+    Text = "Show teammates",
+    Default = false,
+    Tooltip = "Teammates render in the Ally color; enemies use the per-element colors.",
+    Callback = function(v) State.ShowAllies = v end,
+})
+EspGroup:AddToggle("ESPLKL", {
+    Text = "Last known location",
+    Default = false,
+    Tooltip = "Marks where a fighter was last seen when the fog hides them.",
+    Callback = function(v) State.ESPLKL = v end,
+})
+EspGroup:AddSlider("LKLDur", {
+    Text = "LKL duration",
+    Default = 4, Min = 1, Max = 10, Rounding = 1, Suffix = "s",
+    Callback = function(v) State.LKLDur = v end,
+})
+EspGroup:AddToggle("ESPSound", {
+    Text = "Sound events",
+    Default = false,
+    Tooltip = "Markers where sounds play (gunshots, footsteps, flybys). Fog-muted sounds are ignored.",
+    Callback = function(v) State.ESPSound = v end,
+})
+EspGroup:AddSlider("SoundDur", {
+    Text = "Sound duration",
+    Default = 3, Min = 1, Max = 10, Rounding = 1, Suffix = "s",
+    Callback = function(v) State.SoundDur = v end,
+})
+EspGroup:AddToggle("SoundThroughFog", {
+    Text = "Include fog-muted sounds",
+    Default = true,
+    Tooltip = "Also markers sounds the game muted because the player is fog-hidden (labelled with '(fog)'). The sound instances are replicated locally, so this reads data your client already has.",
+    Callback = function(v) State.SoundThroughFog = v end,
+})
+
+EspGroup:AddSlider("ESPMaxDist", {
+    Text = "Max distance",
+    Default = 250, Min = 10, Max = 500, Rounding = 0, Suffix = "m",
+    Callback = function(v) State.ESPMaxDist = v end,
+})
+
+local ChamGroup = Tabs.Visuals:AddRightGroupbox("Chams")
+
+ChamGroup:AddToggle("ESPNeon", {
+    Text = "Neon chams (visible only)",
+    Default = false,
+    Tooltip = "Recolors body parts with neon material - occluded by walls naturally (vis-only). Client-side only, restored on toggle-off.",
+    Callback = function(v)
+        State.ESPNeon = v
         if not v then
             for model in neonSaved do restoreNeon(model) end
         end
-    end)
-    :AddColorPicker("NeonColor", { Default = State.NeonColor, Title = "Neon chams", Callback = function(v) State.NeonColor = v end })
+    end,
+})
 
-add_toggle(ChamGroup, "VMNeon", "Viewmodel neon chams", "VMNeon", false,
-    "Neon recolor on your first-person weapon and arms. Restored on toggle-off/unload.",
-    function(v)
+ChamGroup:AddToggle("VMNeon", {
+    Text = "Viewmodel neon chams",
+    Default = false,
+    Tooltip = "Neon recolor on your first-person weapon and arms. Restored on toggle-off/unload.",
+    Callback = function(v)
+        State.VMNeon = v
         if not v then
             for m in vmSaved do restoreVm(m) end
         end
-    end)
-    :AddColorPicker("VMNeonColor", { Default = State.VMNeonColor, Title = "Viewmodel neon", Callback = function(v) State.VMNeonColor = v end })
+    end,
+})
 
 ChamGroup:AddDivider()
-add_toggle(ChamGroup, "VMOffset", "Viewmodel offset", "VMOffset", false,
-    "Moves the first-person viewmodel root by the offsets below (in view space).")
-local VmDep = ChamGroup:AddDependencyBox()
-add_slider(VmDep, "VMOffX", "Offset right", "VMOffX", 0, -1, 1, 3)
-add_slider(VmDep, "VMOffY", "Offset up", "VMOffY", 0, -1, 1, 3)
-add_slider(VmDep, "VMOffZ", "Offset forward", "VMOffZ", 0, -1, 1, 3)
-VmDep:SetupDependencies({ { Toggles.VMOffset, true } })
 
-add_toggle(SkinGroup, "SkinChanger", "Enabled (client-side)", "SkinChanger", false,
-    "Recolors your weapon with the game's own skin colors. Purely local - nothing replicates.",
-    function(v) if not v then skinRestoreAll() end end)
+ChamGroup:AddToggle("VMOffset", {
+    Text = "Viewmodel offset",
+    Default = false,
+    Tooltip = "Moves the first-person viewmodel root by the offsets below (in view space).",
+    Callback = function(v) State.VMOffset = v end,
+})
+ChamGroup:AddSlider("VMOffX", {
+    Text = "Offset right",
+    Default = 0, Min = -1, Max = 1, Rounding = 3,
+    Callback = function(v) State.VMOffX = v end,
+})
+ChamGroup:AddSlider("VMOffY", {
+    Text = "Offset up",
+    Default = 0, Min = -1, Max = 1, Rounding = 3,
+    Callback = function(v) State.VMOffY = v end,
+})
+ChamGroup:AddSlider("VMOffZ", {
+    Text = "Offset forward",
+    Default = 0, Min = -1, Max = 1, Rounding = 3,
+    Callback = function(v) State.VMOffZ = v end,
+})
 
-local SkinDep = SkinGroup:AddDependencyBox()
-add_dropdown(SkinDep, "SkinWeaponSel", "Weapon", "SkinWeaponSel",
-    { "Auto", table.unpack(KNOWN_WEAPONS) }, 1, "Auto follows the weapon you are holding.")
+local ColorGroup = Tabs.Visuals:AddRightGroupbox("Colors")
+
+ColorGroup:AddLabel("Box"):AddColorPicker("BoxColor", {
+    Default = State.BoxColor,
+    Callback = function(v) State.BoxColor = v end,
+})
+ColorGroup:AddLabel("Name"):AddColorPicker("NameColor", {
+    Default = State.NameColor,
+    Callback = function(v) State.NameColor = v end,
+})
+ColorGroup:AddLabel("Distance"):AddColorPicker("DistColor", {
+    Default = State.DistColor,
+    Callback = function(v) State.DistColor = v end,
+})
+ColorGroup:AddLabel("Weapon"):AddColorPicker("WpnColor", {
+    Default = State.WpnColor,
+    Callback = function(v) State.WpnColor = v end,
+})
+ColorGroup:AddLabel("Tracer"):AddColorPicker("ESPTracerColor", {
+    Default = State.ESPTracerColor,
+    Callback = function(v) State.ESPTracerColor = v end,
+})
+ColorGroup:AddLabel("Skeleton"):AddColorPicker("SkeletonColor", {
+    Default = State.SkeletonColor,
+    Callback = function(v) State.SkeletonColor = v end,
+})
+ColorGroup:AddLabel("Neon chams"):AddColorPicker("NeonColor", {
+    Default = State.NeonColor,
+    Callback = function(v) State.NeonColor = v end,
+})
+ColorGroup:AddLabel("Viewmodel neon"):AddColorPicker("VMNeonColor", {
+    Default = State.VMNeonColor,
+    Callback = function(v) State.VMNeonColor = v end,
+})
+
+local SkinGroup = Tabs.Visuals:AddRightGroupbox("Skin changer")
+
+SkinGroup:AddToggle("SkinChanger", {
+    Text = "Enabled (client-side)",
+    Default = false,
+    Tooltip = "Recolors your weapon with the game's own skin colors. Purely local - nothing replicates to the server or other players.",
+    Callback = function(v)
+        State.SkinChanger = v
+        if not v then skinRestoreAll() end
+    end,
+})
+
+SkinGroup:AddDropdown("SkinWeaponSel", {
+    Values = { "Auto", table.unpack(KNOWN_WEAPONS) },
+    Default = 1,
+    Multi = false,
+    Text = "Weapon",
+    Tooltip = "Auto follows the weapon you are holding.",
+    Callback = function(v) State.SkinWeaponSel = v end,
+})
+
 do
     local names = { "None" }
     for _, s in SkinsCatalog do table.insert(names, s.Id) end
-    SkinDep:AddDropdown("SkinSel", {
+    SkinGroup:AddDropdown("SkinSel", {
         Values = names,
         Default = 1,
         Multi = false,
@@ -1928,80 +2069,164 @@ do
         end,
     })
 end
-SkinDep:AddLabel("The game's own color schemes, applied to your weapon locally.", true)
-SkinDep:SetupDependencies({ { Toggles.SkinChanger, true } })
+SkinGroup:AddLabel("Skins are the game's own color schemes (NightGlass, Frostbite, GoldStandard...) applied to your weapon locally.", true)
+ColorGroup:AddLabel("Off-screen arrows"):AddColorPicker("ArrowColor", {
+    Default = State.ArrowColor,
+    Callback = function(v) State.ArrowColor = v end,
+})
+ColorGroup:AddLabel("Last known pos"):AddColorPicker("LKLColor", {
+    Default = State.LKLColor,
+    Callback = function(v) State.LKLColor = v end,
+})
+ColorGroup:AddLabel("Sound events"):AddColorPicker("SoundColor", {
+    Default = State.SoundColor,
+    Callback = function(v) State.SoundColor = v end,
+})
+ColorGroup:AddLabel("Teammates (all elements)"):AddColorPicker("AllyColor", {
+    Default = State.AllyColor,
+    Callback = function(v) State.AllyColor = v end,
+})
+ColorGroup:AddDivider()
+ColorGroup:AddLabel("Health bars use a fixed green-to-red gradient.", true)
 
--- ===== World ====================================================================================
-local CamGroup = Tabs.World:AddLeftGroupbox("Camera")
+local CamGroup = Tabs.Visuals:AddLeftGroupbox("Camera")
 
-add_toggle(CamGroup, "FOVChanger", "Custom FOV", "FOVChanger", false,
-    "Overrides the game's FOV every frame (ADS zoom is flattened while enabled).",
-    function(v) if not v then Camera.FieldOfView = 70 end end)
-local FovDep = CamGroup:AddDependencyBox()
-add_slider(FovDep, "FOVValue", "FOV", "FOVValue", 80, 30, 130, 0, "deg")
-FovDep:SetupDependencies({ { Toggles.FOVChanger, true } })
+CamGroup:AddToggle("FOVChanger", {
+    Text = "Custom FOV",
+    Default = false,
+    Tooltip = "Overrides the game's FOV every frame (ADS zoom is flattened while enabled).",
+    Callback = function(v)
+        State.FOVChanger = v
+        if not v then Camera.FieldOfView = 70 end
+    end,
+})
+CamGroup:AddSlider("FOVValue", {
+    Text = "FOV",
+    Default = 80, Min = 30, Max = 130, Rounding = 0, Suffix = "deg",
+    Callback = function(v) State.FOVValue = v end,
+})
 
-local LightGroup = Tabs.World:AddRightGroupbox("Lighting & rendering")
+local LightGroup = Tabs.Visuals:AddLeftGroupbox("Lighting")
 
-add_toggle(LightGroup, "Fullbright", "Fullbright", "Fullbright", false,
-    "Raises ambient light so dark corners are lit. Restored on toggle-off/unload.",
-    function(v) if not v then restoreLighting() end end)
-add_toggle(LightGroup, "NoShadows", "No shadows", "NoShadows", false, nil,
-    function(v) if not v then restoreLighting() end end)
-add_toggle(LightGroup, "NoFog", "No fog", "NoFog", false,
-    "Zeroes atmosphere/fog rendering. The fog-of-war hiding players is server-side and unaffected.",
-    function(v) if not v then restoreLighting() end end)
-add_toggle(LightGroup, "NoTextures", "No textures (flat colors)", "NoTextures", false,
-    "Strips SurfaceAppearances, mesh textures and decals, and flattens materials. Restored on toggle-off/unload.",
-    function(v) if not v then restoreTextures() end end)
-LightGroup:AddDivider()
-add_toggle(LightGroup, "NoWalkAnim", "No walk animation (others)", "NoWalkAnim", false,
-    "Freezes other fighters' animations. Purely visual; self-heals on toggle-off.")
+LightGroup:AddToggle("Fullbright", {
+    Text = "Fullbright",
+    Default = false,
+    Tooltip = "Raises ambient light so dark corners are lit. Restored on toggle-off/unload.",
+    Callback = function(v)
+        State.Fullbright = v
+        if not v then restoreLighting() end
+    end,
+})
 
--- ===== Gun Mods =================================================================================
-local GunGroup = Tabs["Gun Mods"]:AddLeftGroupbox("Recoil dampener")
+LightGroup:AddToggle("NoShadows", {
+    Text = "No shadows",
+    Default = false,
+    Callback = function(v)
+        State.NoShadows = v
+        if not v then restoreLighting() end
+    end,
+})
 
-add_toggle(GunGroup, "DampEnabled", "Enabled (visual, experimental)", "DampEnabled", false,
-    "Cancels part of the camera's upward drift while firing. Never touches the game's guarded Recoil code.",
-    function(v)
+LightGroup:AddToggle("NoFog", {
+    Text = "No fog",
+    Default = false,
+    Tooltip = "Zeroes atmosphere/fog rendering. Note: the fog-of-war hiding players is server-side and unaffected.",
+    Callback = function(v)
+        State.NoFog = v
+        if not v then restoreLighting() end
+    end,
+})
+
+LightGroup:AddToggle("NoTextures", {
+    Text = "No textures (flat colors)",
+    Default = false,
+    Tooltip = "Strips SurfaceAppearances, mesh textures and decals, and flattens materials. Restored on toggle-off/unload.",
+    Callback = function(v)
+        State.NoTextures = v
+        if not v then restoreTextures() end
+    end,
+})
+
+LightGroup:AddToggle("NoWalkAnim", {
+    Text = "No walk animation (others)",
+    Default = false,
+    Tooltip = "Freezes other fighters' animations - they glide in a stiff rest pose. Purely visual; self-heals on toggle-off.",
+    Callback = function(v) State.NoWalkAnim = v end,
+})
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- UI: Gun Mods tab
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+local GunGroup = Tabs["Gun Mods"]:AddLeftGroupbox("Recoil")
+
+GunGroup:AddToggle("DampEnabled", {
+    Text = "Recoil dampener (visual, experimental)",
+    Default = false,
+    Tooltip = "Cancels part of the camera's upward drift while firing. Cosmetic only - never touches the game's guarded Recoil code.",
+    Callback = function(v)
+        State.DampEnabled = v
         startDampener()
-        if v and State.MacroEnabled then
-            Library:Notify("Dampener and macro are both on - use one or the other.", 5)
-        end
-    end)
-local DampDep = GunGroup:AddDependencyBox()
-add_slider(DampDep, "DampStrength", "Dampening", "DampStrength", 60, 0, 100, 0, "%")
-DampDep:SetupDependencies({ { Toggles.DampEnabled, true } })
-GunGroup:AddLabel("Only counter-rotates the camera. The game's recoil/spread code is not modified.", true)
+    end,
+})
+
+GunGroup:AddSlider("DampStrength", {
+    Text = "Dampening",
+    Default = 60, Min = 0, Max = 100, Rounding = 0, Suffix = "%",
+    Callback = function(v) State.DampStrength = v end,
+})
+
+GunGroup:AddLabel("Safe: this only counter-rotates the camera. The game's recoil/spread code is tamper-guarded and was NOT modified.", true)
 
 local MacroGroup = Tabs["Gun Mods"]:AddRightGroupbox("Recoil macro")
 
-add_toggle(MacroGroup, "MacroEnabled", "Pull down while holding LMB", "MacroEnabled", false,
-    "Constant downward camera pull for as long as left click is held.",
-    function(v)
-        if v and State.DampEnabled then
-            Library:Notify("Dampener and macro are both on - use one or the other.", 5)
-        end
-    end)
+MacroGroup:AddToggle("MacroEnabled", {
+    Text = "Pull down while holding LMB",
+    Default = false,
+    Tooltip = "Classic recoil macro: constant downward camera pull for as long as left click is held.",
+    Callback = function(v) State.MacroEnabled = v end,
+})
 
-local MacroDep = MacroGroup:AddDependencyBox()
-add_slider(MacroDep, "MacroStrength", "Pull strength", "MacroStrength", 12, 1, 40, 1, "deg/s")
-add_slider(MacroDep, "MacroRamp", "Ramp-up", "MacroRamp", 0.4, 0, 1.5, 2, "s",
-    "Pull starts gentle and climbs to full strength over this time.")
-add_slider(MacroDep, "MacroSmooth", "Smoothing", "MacroSmooth", 8, 1, 20, 1, nil,
-    "How quickly the pull approaches its target speed. Higher = snappier.")
-add_toggle(MacroDep, "MacroPerWeapon", "Per-weapon strength", "MacroPerWeapon", false,
-    "Uses the per-weapon strength for the weapon you are holding (falls back to global).")
-MacroDep:SetupDependencies({ { Toggles.MacroEnabled, true } })
+MacroGroup:AddSlider("MacroStrength", {
+    Text = "Pull strength",
+    Default = 12, Min = 1, Max = 40, Rounding = 1, Suffix = "deg/s",
+    Callback = function(v) State.MacroStrength = v end,
+})
 
-local WeaponDep = MacroGroup:AddDependencyBox()
-add_dropdown(WeaponDep, "MacroWeaponSel", "Weapon", "MacroWeaponSel", KNOWN_WEAPONS, 5, nil,
-    function(v)
+MacroGroup:AddSlider("MacroRamp", {
+    Text = "Ramp-up",
+    Default = 0.4, Min = 0, Max = 1.5, Rounding = 2, Suffix = "s",
+    Tooltip = "Pull starts gentle and climbs to full strength over this time.",
+    Callback = function(v) State.MacroRamp = v end,
+})
+
+MacroGroup:AddSlider("MacroSmooth", {
+    Text = "Smoothing",
+    Default = 8, Min = 1, Max = 20, Rounding = 1,
+    Tooltip = "How quickly the pull approaches its target speed. Higher = snappier.",
+    Callback = function(v) State.MacroSmooth = v end,
+})
+
+MacroGroup:AddToggle("MacroPerWeapon", {
+    Text = "Per-weapon strength",
+    Default = false,
+    Tooltip = "Uses the per-weapon strength for the weapon you are holding (falls back to global).",
+    Callback = function(v) State.MacroPerWeapon = v end,
+})
+
+MacroGroup:AddDropdown("MacroWeaponSel", {
+    Values = KNOWN_WEAPONS,
+    Default = 5,
+    Multi = false,
+    Text = "Weapon",
+    Callback = function(v)
+        State.MacroWeaponSel = v
         if Options.MacroWpnStrength then
             Options.MacroWpnStrength:SetValue(State.WeaponStrength[v] or State.MacroStrength)
         end
-    end)
-WeaponDep:AddSlider("MacroWpnStrength", {
+    end,
+})
+
+MacroGroup:AddSlider("MacroWpnStrength", {
     Text = "Weapon strength",
     Default = 12, Min = 1, Max = 40, Rounding = 1, Suffix = "deg/s",
     Tooltip = "Saved for the weapon selected above.",
@@ -2013,60 +2238,27 @@ WeaponDep:AddSlider("MacroWpnStrength", {
         end
     end,
 })
-WeaponDep:SetupDependencies({ { Toggles.MacroEnabled, true }, { Toggles.MacroPerWeapon, true } })
 
--- ===== Settings =================================================================================
+MacroGroup:AddLabel("Alternative to the dampener above - use one or the other, not both at once.", true)
+
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
+-- UI Settings tab
+-- ///////////////////////////////////////////////////////////////////////////////////////////////////
 local MenuGroup = Tabs["UI Settings"]:AddLeftGroupbox("Menu")
 
+MenuGroup:AddButton({ Text = "Unload", Func = function() Library:Unload() end })
 MenuGroup:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
 Library.ToggleKeybind = Options.MenuKeybind
-
-MenuGroup:AddToggle("ShowWatermark", {
-    Text = "Watermark",
-    Default = true,
-    Callback = function(v) Library:SetWatermarkVisibility(v) end,
-})
-MenuGroup:AddToggle("ShowKeybindList", {
-    Text = "Keybind list",
-    Default = true,
-    Callback = function(v)
-        pcall(function() Library.KeybindFrame.Visible = v end)
-    end,
-})
-
-MenuGroup:AddDivider()
-
-local PANIC_TOGGLES = {
-    "AimEnabled", "TrigEnabled", "ESPEnabled", "ESPNeon", "VMNeon", "VMOffset",
-    "SkinChanger", "FOVChanger", "Fullbright", "NoShadows", "NoFog", "NoTextures",
-    "NoWalkAnim", "DampEnabled", "MacroEnabled",
-}
-
-MenuGroup:AddButton({
-    Text = "Panic: disable all features",
-    Tooltip = "Turns every feature toggle off and restores visuals. Menu stays open.",
-    Func = function()
-        for _, idx in PANIC_TOGGLES do
-            local t = Toggles[idx]
-            if t then t:SetValue(false) end
-        end
-        Library:Notify("All features disabled.", 3)
-    end,
-})
-MenuGroup:AddButton({ Text = "Unload", Func = function() Library:Unload() end })
 
 ThemeManager:SetLibrary(Library)
 SaveManager:SetLibrary(Library)
 SaveManager:IgnoreThemeSettings()
-SaveManager:SetIgnoreIndexes({ "MenuKeybind", "ShowWatermark", "ShowKeybindList" })
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
 ThemeManager:SetFolder("RoSiegeAux")
 SaveManager:SetFolder("RoSiegeAux/RoSiege")
 SaveManager:BuildConfigSection(Tabs["UI Settings"])
 ThemeManager:ApplyToTab(Tabs["UI Settings"])
 SaveManager:LoadAutoloadConfig()
-
-pcall(function() Library.KeybindFrame.Visible = Toggles.ShowKeybindList.Value end)
-Library:Notify("RoSiege aux loaded - press the menu key to toggle.", 5)
 
 -- ///////////////////////////////////////////////////////////////////////////////////////////////////
 -- Watermark + main loops
