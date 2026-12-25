@@ -1,1 +1,87 @@
+local CollectionService = game:GetService("CollectionService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 
+local TARGET_TAG = "AimTarget"
+local TOGGLE_KEY = Enum.KeyCode.T
+local MAX_DISTANCE = 500
+
+local is_enabled = true
+local visuals = {}
+
+local function remove_visual(model)
+	local visual = visuals[model]
+	if visual then
+		visual.highlight:Destroy()
+		visual.billboard:Destroy()
+		visuals[model] = nil
+	end
+end
+
+local function create_visual(model)
+	local highlight = Instance.new("Highlight")
+	highlight.FillTransparency = 0.7
+	highlight.FillColor = Color3.fromRGB(255, 80, 120)
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.Adornee = model
+	highlight.Parent = model
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Size = UDim2.fromOffset(180, 24)
+	billboard.StudsOffset = Vector3.new(0, 2, 0)
+	billboard.AlwaysOnTop = true
+	billboard.Parent = model
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = Color3.new(1, 1, 1)
+	label.TextStrokeTransparency = 0
+	label.TextSize = 14
+	label.Parent = billboard
+
+	visuals[model] = { highlight = highlight, billboard = billboard, label = label }
+end
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if not processed and input.KeyCode == TOGGLE_KEY then
+		is_enabled = not is_enabled
+	end
+end)
+
+CollectionService:GetInstanceRemovedSignal(TARGET_TAG):Connect(remove_visual)
+
+RunService.RenderStepped:Connect(function()
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	for model in visuals do
+		if not model:IsDescendantOf(workspace) then
+			remove_visual(model)
+		end
+	end
+
+	for _, model in CollectionService:GetTagged(TARGET_TAG) do
+		local humanoid = model:FindFirstChildOfClass("Humanoid")
+		local head = model:FindFirstChild("Head")
+		if not (model:IsDescendantOf(workspace) and humanoid and head) then
+			remove_visual(model)
+			continue
+		end
+
+		local distance = (head.Position - camera.CFrame.Position).Magnitude
+		local is_shown = is_enabled and humanoid.Health > 0 and distance <= MAX_DISTANCE
+
+		if not visuals[model] then
+			create_visual(model)
+		end
+
+		local visual = visuals[model]
+		visual.highlight.Enabled = is_shown
+		visual.billboard.Enabled = is_shown
+		visual.billboard.Adornee = head
+		visual.label.Text = string.format("%s | %d HP | %d studs", model.Name, humanoid.Health, distance)
+	end
+end)
